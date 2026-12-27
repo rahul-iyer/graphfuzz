@@ -21,6 +21,9 @@ pub struct Statement {
     pub sql: String,
     /// Read its rows; otherwise run it for its effect.
     pub read: bool,
+    /// Run it in a second session, which sees what the first has committed.
+    #[serde(default)]
+    pub outside: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -70,8 +73,14 @@ pub fn worker_main(backend: &str, path: Option<PathBuf>) -> Result<()> {
     match backend {
         #[cfg(feature = "duckgql")]
         "duckgql" => {
-            let connection = duckdb::Connection::open_in_memory()?;
+            let first = duckdb::Connection::open_in_memory()?;
+            let second = first.try_clone()?;
+            let mut session = Session::default();
             serve(|statement, timeout| {
+                if session.has(statement) {
+                    return StatementResult::Done;
+                }
+                let connection = if statement.outside { &second } else { &first };
                 let interrupt = connection.interrupt_handle();
                 let (done, finished) = channel::<()>();
                 // Stops a statement that runs past its timeout; the parent kills the worker if this fails.
@@ -80,7 +89,7 @@ pub fn worker_main(backend: &str, path: Option<PathBuf>) -> Result<()> {
                         interrupt.interrupt();
                     }
                 });
-                let result = run_duckdb(&connection, statement);
+                let result = run_duckdb(connection, statement);
                 let _ = done.send(());
                 let _ = timer.join();
                 result
@@ -101,13 +110,45 @@ pub fn worker_main(backend: &str, path: Option<PathBuf>) -> Result<()> {
                 }
             }
             let database = lbug::Database::new(&path, lbug::SystemConfig::default())?;
-            let connection = lbug::Connection::new(&database)?;
+            let first = lbug::Connection::new(&database)?;
+            let second = lbug::Connection::new(&database)?;
             serve(|statement, timeout| {
+                let connection = if statement.outside { &second } else { &first };
                 connection.set_query_timeout(timeout.as_millis() as u64);
-                run_ladybug(&connection, statement)
+                run_ladybug(connection, statement)
             })
         }
         other => bail!("no worker backend '{other}' in this build (the embedded engines are the duckgql and ladybug features)"),
+    }
+}
+
+/// The graph the first connection's session uses. Choosing it takes DuckGQL longer than most queries do, and every
+/// request begins with it, so a choice that changes nothing is skipped.
+#[cfg(feature = "duckgql")]
+#[derive(Default)]
+struct Session {
+    chosen: Option<String>,
+}
+
+#[cfg(feature = "duckgql")]
+impl Session {
+    /// Whether the statement only chooses the graph already in use; notes what it does to the choice otherwise.
+    fn has(&mut self, statement: &Statement) -> bool {
+        if statement.outside {
+            return false;
+        }
+        let text = statement.sql.to_ascii_uppercase();
+        if text.starts_with("SESSION SET GRAPH ") {
+            let same = self.chosen.as_ref() == Some(&statement.sql);
+            self.chosen = Some(statement.sql.clone());
+            return same;
+        }
+        // Reads and settings leave the session's graph alone. After anything else it is chosen again.
+        let harmless = statement.read || ["SET ", "RESET ", "PRAGMA "].iter().any(|start| text.starts_with(start));
+        if !harmless || text.contains("SESSION") || text.contains("GRAPH") {
+            self.chosen = None;
+        }
+        false
     }
 }
 
@@ -176,15 +217,15 @@ fn ladybug_value(value: lbug::Value) -> Val {
     match value {
         L::Null(_) => Val::Null,
         L::Bool(value) => Val::Bool(value),
-        L::Int64(value) => Val::Num(value as f64),
+        L::Int64(value) => Val::int(value as i128),
         L::Int32(value) => Val::Num(value as f64),
         L::Int16(value) => Val::Num(value as f64),
         L::Int8(value) => Val::Num(value as f64),
-        L::UInt64(value) => Val::Num(value as f64),
+        L::UInt64(value) => Val::int(value as i128),
         L::UInt32(value) => Val::Num(value as f64),
         L::UInt16(value) => Val::Num(value as f64),
         L::UInt8(value) => Val::Num(value as f64),
-        L::Int128(value) => Val::Num(value as f64),
+        L::Int128(value) => Val::int(value),
         L::Double(value) => Val::Num(value),
         L::Float(value) => Val::Num(value as f64),
         L::Decimal(value) => Val::Num(value.to_string().parse().unwrap_or(f64::NAN)),
@@ -310,8 +351,11 @@ impl Worker {
         if self.child.is_none() {
             self.start()?;
         }
-        // The worker interrupts a statement at the timeout; waiting twice as long per statement allows for that.
-        let wait = self.timeout * (2 * statements.len() as u32 + 1);
+        // The worker interrupts a statement at the timeout. One that does not heed it is waited for only a little
+        // longer; statements that choose a graph or a setting take no time to speak of.
+        let quick = |sql: &str| ["SESSION ", "SET ", "RESET ", "PRAGMA ", "BEGIN", "ROLLBACK"].iter().any(|start| sql.starts_with(start));
+        let slow = statements.iter().filter(|statement| statement.read || !quick(&statement.sql)).count().max(1);
+        let wait = self.timeout * slow as u32 + Duration::from_secs(5);
         let outcome = self.send(statements, wait)?;
         if !matches!(outcome, RunOutcome::Results(_)) {
             self.restarts += 1;

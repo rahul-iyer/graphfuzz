@@ -11,23 +11,31 @@ categories = ["development-tools::testing", "database"]
 publish = false
 
 [features]
-default = ["duckgql"]
+default = ["duckgql", "claude"]
 # DuckGQL through a libduckdb that links the duckgql extension; see .cargo/config.toml.example.
 duckgql = ["dep:duckdb"]
 # Ladybug, embedded through the lbug crate; optional, for Ladybug against Neo4j.
 ladybug = ["dep:lbug"]
+# Apache AGE, through the postgres crate.
+age = ["dep:postgres"]
+# Lets diff-fuzz ask Claude what a change could break; without it, --llm-command or --plan does.
+claude = ["dep:anthropic", "dep:schemars", "dep:tokio"]
 
 [dependencies]
+anthropic = { version = "0.5.0", features = ["schemars"], optional = true }
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 # Links the libduckdb that DUCKDB_LIB_DIR names, so it can be a DuckDB build with extensions linked in.
 duckdb = { version = "=1.20000.2", optional = true }
 lbug = { version = "0.22.3", optional = true }
+postgres = { version = "0.19", optional = true }
+schemars = { version = "1.2.3", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = "0.9"
 time = "0.3"
+tokio = { version = "1.55.0", default-features = false, features = ["rt", "time"], optional = true }
 ureq = { version = "3", features = ["json"] }
 
 [lints.clippy]
@@ -35,3 +43,7 @@ ureq = { version = "3", features = ["json"] }
 too_many_arguments = "allow"
 type_complexity = "allow"
 needless_range_loop = "allow"
+
+[profile.test]
+# The reference evaluator answers thousands of queries in the tests.
+opt-level = 2

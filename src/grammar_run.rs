@@ -15,6 +15,7 @@ use crate::config::{FileConfig, GrammarConfig};
 use crate::derive::{Deriver, Target};
 use crate::engine::Outcome;
 use crate::g4::Grammar;
+use crate::runner::Schemas;
 use crate::schema::Schema;
 use crate::value::multiset;
 
@@ -87,7 +88,7 @@ fn answer(outcome: Outcome) -> (Answer, Option<Vec<String>>) {
 fn digests(slot: &mut Slot, schema: &Schema) -> Result<Vec<Vec<String>>> {
     let mut result = Vec::new();
     for digest in digest_queries(schema) {
-        match slot.engine.read(&format!("{}{}", slot.profile.prefix, digest))? {
+        match slot.engine.read(&crate::render::render(&digest, &slot.profile))? {
             Outcome::Rows { rows, .. } => result.push(multiset(&rows)),
             other => result.push(vec![format!("{other:?}")]),
         }
@@ -95,7 +96,7 @@ fn digests(slot: &mut Slot, schema: &Schema) -> Result<Vec<Vec<String>>> {
     Ok(result)
 }
 
-pub fn run_grammars(file: &FileConfig, slots: &mut [Slot], schema: &Schema, out: &Path) -> Result<()> {
+pub fn run_grammars(file: &FileConfig, slots: &mut [Slot], schemas: &Schemas, out: &Path) -> Result<()> {
     let mut report = String::new();
     let _ = writeln!(
         report,
@@ -103,12 +104,11 @@ pub fn run_grammars(file: &FileConfig, slots: &mut [Slot], schema: &Schema, out:
         file.seed
     );
     let mut jsonl = std::fs::File::create(out.join("grammar.jsonl"))?;
-    let undirected = file.schema.build(true)?;
     for (name, settings) in &file.grammars {
         if !settings.enabled {
             continue;
         }
-        run_grammar(name, settings, slots, schema, &undirected, file.seed, &mut report, &mut jsonl)?;
+        run_grammar(name, settings, slots, &schemas.compared, &schemas.undirected, &mut report, &mut jsonl)?;
     }
     std::fs::write(out.join("grammar.md"), report)?;
     eprintln!("wrote {} and {}", out.join("grammar.md").display(), out.join("grammar.jsonl").display());
@@ -121,7 +121,6 @@ fn run_grammar(
     slots: &mut [Slot],
     schema: &Schema,
     undirected: &Schema,
-    seed: u64,
     report: &mut String,
     jsonl: &mut std::fs::File,
 ) -> Result<()> {
@@ -163,7 +162,7 @@ fn run_grammar(
             for (position, &index) in engines.iter().enumerate() {
                 if digests(&mut slots[index], schema)? != initial[position] {
                     let profile = slots[index].profile.clone();
-                    slots[index].engine.setup(schema, undirected, seed, &profile)?;
+                    slots[index].engine.setup(schema, undirected, &profile, true)?;
                     *reloads.entry(slots[index].name.clone()).or_default() += 1;
                 }
             }

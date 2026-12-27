@@ -1,0 +1,32 @@
+# Spanner Graph's GQL: the reading half of the language, over tables. One datetime type, an instant.
+extends: gql
+name: spanner
+prefix: "GRAPH graphfuzz "
+unsupported:
+  - edge_undirected
+  - edge_left_or_undirected
+  - edge_undirected_or_right
+  - quant_plus                # a quantifier needs an upper bound
+  - quant_star
+  - all_shortest
+  - shortest_k
+  - shortest_k_groups
+  - any_k
+  - match_repeatable
+  - match_different
+  - otherwise
+  - finish
+  - return_star
+  - xor
+  - all_different
+  - same
+  - property_exists
+  - is_typed
+  - is_normalized
+syntax:
+  multi_label: false
+  explicit_nulls: false       # no NULLS FIRST or LAST
+  nulls_by_key: true
+  set_distinct: " DISTINCT"
+  functions: {collect_list: array_agg, size: array_length}
+  literals: {local_datetime: "TIMESTAMP '{}Z'"}

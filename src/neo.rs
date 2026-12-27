@@ -64,11 +64,18 @@ impl Neo {
         Ok(Self::result(&self.post(&self.base, statement)?))
     }
 
-    /// Runs statements in one transaction and rolls it back.
-    pub fn run_rolled_back(&self, statements: &[String]) -> Result<Vec<StatementResult>> {
+    /// The plan EXPLAIN gives a statement; None if it does not compile.
+    pub fn plan(&self, statement: &str) -> Result<Option<Value>> {
+        Ok(self.post(&self.base, &format!("EXPLAIN {statement}"))?.get("queryPlan").cloned())
+    }
+
+    /// Runs `steps` and then `reads` in one transaction and rolls it back, stopping at the first that fails.
+    /// The reads `outside` run in transactions of their own before the rollback, and are returned second.
+    pub fn run_rolled_back(&self, steps: &[String], reads: &[String], outside: &[String]) -> Result<(Vec<StatementResult>, Vec<StatementResult>)> {
         let mut results = Vec::new();
+        let mut seen = Vec::new();
         let mut transaction: Option<String> = None;
-        for statement in statements {
+        for statement in steps.iter().chain(reads) {
             let url = match &transaction {
                 Some(id) => format!("{}/tx/{}", self.base, id),
                 None => format!("{}/tx", self.base),
@@ -87,8 +94,11 @@ impl Neo {
             }
         }
         if let Some(id) = transaction {
+            for statement in outside {
+                seen.push(self.run(statement)?);
+            }
             let _ = self.agent.delete(format!("{}/tx/{}", self.base, id)).header("Authorization", &self.authorization).call();
         }
-        Ok(results)
+        Ok((results, seen))
     }
 }

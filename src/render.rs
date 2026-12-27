@@ -27,10 +27,6 @@ struct Printer<'a> {
     scope: bool,
 }
 
-fn quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
 impl Printer<'_> {
     fn with_style(&self) -> bool {
         self.profile.syntax.linear_as_with
@@ -43,6 +39,8 @@ impl Printer<'_> {
                 self.linear(linear)
             }
             Query::Composite(left, op, right) => {
+                let distinct =
+                    if matches!(op, SetOp::Union | SetOp::Except | SetOp::Intersect) { self.profile.syntax.set_distinct.clone() } else { String::new() };
                 let op = match op {
                     SetOp::Union => "UNION",
                     SetOp::UnionAll => "UNION ALL",
@@ -53,7 +51,7 @@ impl Printer<'_> {
                 };
                 let left = self.query(left);
                 let right = self.query(right);
-                format!("{left} {op} {right}")
+                format!("{left} {op}{distinct} {right}")
             }
             Query::Next(parts) => {
                 self.scope = false;
@@ -307,8 +305,11 @@ impl Printer<'_> {
             // openCypher writes a conjunction of labels as :A:B.
             LabelExpr::And(left, right) if colon => format!("{}:{}", self.label(left), self.label(right)),
             LabelExpr::Or(left, right) if colon => format!("{}|{}", self.label(left), self.label(right)),
+            // Without brackets, which an INSERT does not take.
+            LabelExpr::And(left, right) if names_only(label) => format!("{}&{}", self.label(left), self.label(right)),
             LabelExpr::And(left, right) => format!("({}&{})", self.label(left), self.label(right)),
             LabelExpr::Or(left, right) => format!("({}|{})", self.label(left), self.label(right)),
+            LabelExpr::Not(inner) if matches!(**inner, LabelExpr::And(..)) && names_only(inner) => format!("!({})", self.label(inner)),
             LabelExpr::Not(inner) => format!("!{}", self.label(inner)),
             LabelExpr::Wildcard => "%".to_string(),
         }
@@ -330,6 +331,9 @@ impl Printer<'_> {
             .iter()
             .map(|item| {
                 let mut text = self.expr(&item.expr);
+                if self.profile.syntax.nulls_by_key {
+                    text = format!("{text} IS {}NULL, {text}", if item.desc { "NOT " } else { "" });
+                }
                 if item.desc {
                     text.push_str(" DESC");
                 }
@@ -377,9 +381,29 @@ impl Printer<'_> {
         text
     }
 
+    fn quote(&self, value: &str) -> String {
+        if self.profile.syntax.strings == "backslash" {
+            format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
+        } else {
+            format!("'{}'", value.replace('\'', "''"))
+        }
+    }
+
     fn literal(&mut self, literal: &Lit) -> String {
         match literal {
             Lit::Int(value) => value.to_string(),
+            Lit::Float(value) if !value.is_finite() => {
+                let name = if value.is_nan() {
+                    "NaN"
+                } else if *value > 0.0 {
+                    "Infinity"
+                } else {
+                    "-Infinity"
+                };
+                self.typed_literal("special_float", "CAST('{}' AS FLOAT64)", name)
+            }
+            // Rust writes the smallest and largest doubles with an exponent already.
+            Lit::Float(value) if format!("{value:?}").contains('e') => format!("{value:?}").replace('e', "E"),
             Lit::Float(value) => {
                 if self.profile.syntax.float_exponent {
                     format!("{value:?}E0")
@@ -387,7 +411,7 @@ impl Printer<'_> {
                     format!("{value:?}")
                 }
             }
-            Lit::Str(value) => quote(value),
+            Lit::Str(value) => self.quote(value),
             Lit::Bool(value) => value.to_string().to_uppercase(),
             Lit::Null => "NULL".to_string(),
             Lit::Decimal(value) => value.clone(),
@@ -401,7 +425,8 @@ impl Printer<'_> {
     /// A value written with the profile's template for its type, as date('2021-03-04') in Cypher.
     fn typed_literal(&self, kind: &str, default: &str, value: &str) -> String {
         let template = self.profile.syntax.literals.get(kind).map(String::as_str).unwrap_or(default);
-        template.replace("{}", &value.replace('\'', "''"))
+        // {wall} is a zoned datetime without its zone, for engines that have none; every literal is in UTC.
+        template.replace("{}", &value.replace('\'', "''")).replace("{wall}", value.trim_end_matches('Z'))
     }
 
     fn expr(&mut self, expr: &Expr) -> String {
@@ -546,5 +571,14 @@ impl Printer<'_> {
         let function = self.profile.function(name);
         let function = if self.profile.name == "gql" && name == "size" { "SIZE" } else { function };
         format!("{}({})", function, printed.join(", "))
+    }
+}
+
+/// Whether a label expression is one name or several joined by &.
+fn names_only(label: &LabelExpr) -> bool {
+    match label {
+        LabelExpr::Name(_) => true,
+        LabelExpr::And(left, right) => names_only(left) && names_only(right),
+        _ => false,
     }
 }

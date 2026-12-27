@@ -4,8 +4,17 @@
 use crate::ast::*;
 
 /// Greedily reduces `query` while `still_fails` holds, trying at most `budget` variants.
-pub fn reduce(query: &Query, budget: usize, mut still_fails: impl FnMut(&Query) -> bool) -> Query {
-    let mut current = query.clone();
+pub fn reduce(query: &Query, budget: usize, still_fails: impl FnMut(&Query) -> bool) -> Query {
+    shrink(query, budget, candidates, still_fails)
+}
+
+/// Reduces an expression the same way.
+pub fn reduce_expr(expr: &Expr, budget: usize, still_fails: impl FnMut(&Expr) -> bool) -> Expr {
+    shrink(expr, budget, |expr| expr_candidates(expr).into_iter().filter(|other| format!("{other:?}").len() < format!("{expr:?}").len()).collect(), still_fails)
+}
+
+fn shrink<T: Clone>(whole: &T, budget: usize, candidates: impl Fn(&T) -> Vec<T>, mut still_fails: impl FnMut(&T) -> bool) -> T {
+    let mut current = whole.clone();
     let mut tried = 0;
     'progress: loop {
         for candidate in candidates(&current) {
@@ -78,12 +87,57 @@ fn expr_candidates(expr: &Expr) -> Vec<Expr> {
                 result.push((**otherwise).clone());
             }
         }
-        Expr::Agg { arg: Some(_), name, distinct } => result.push(Expr::Agg { name: name.clone(), distinct: *distinct, arg: None }),
+        Expr::Agg { arg: Some(_), .. } => result.push(Expr::Agg { name: "count".to_string(), distinct: false, arg: None }),
         _ => {}
     }
-    if !matches!(expr, Expr::Lit(_)) {
+    if !matches!(expr, Expr::Lit(lit) if *lit != Lit::Null) {
         result.push(Expr::Lit(Lit::Bool(true)));
+        result.push(Expr::Lit(Lit::Bool(false)));
         result.push(Expr::Lit(Lit::Int(1)));
+    }
+    // Then the same expression with one operand simpler, for a failure that needs the operator.
+    match expr {
+        Expr::Bin(op, left, right) => {
+            result.extend(expr_candidates(left).into_iter().map(|left| Expr::Bin(*op, Box::new(left), right.clone())));
+            result.extend(expr_candidates(right).into_iter().map(|right| Expr::Bin(*op, left.clone(), Box::new(right))));
+        }
+        Expr::Not(inner) => result.extend(expr_candidates(inner).into_iter().map(Expr::negate)),
+        Expr::Exists(body) => {
+            let (ExistsBody::Pattern(paths, filter) | ExistsBody::Match(paths, filter)) = &**body;
+            // A pattern alone says the same as one with MATCH.
+            if matches!(**body, ExistsBody::Match(..)) {
+                result.push(Expr::Exists(Box::new(ExistsBody::Pattern(paths.clone(), filter.clone()))));
+            }
+            let mut push = |paths: Vec<PathPat>, filter: Option<Expr>| {
+                let body = if matches!(**body, ExistsBody::Pattern(..)) { ExistsBody::Pattern(paths, filter) } else { ExistsBody::Match(paths, filter) };
+                result.push(Expr::Exists(Box::new(body)));
+            };
+            for (index, path) in paths.iter().enumerate().filter(|(_, path)| path.start.var.is_some()) {
+                let mut paths = paths.clone();
+                paths[index].start = NodePat { var: None, ..path.start.clone() };
+                push(paths, filter.clone());
+            }
+            if let Some(filter) = filter {
+                push(paths.clone(), None);
+                expr_candidates(filter).into_iter().for_each(|filter| push(paths.clone(), Some(filter)));
+            }
+            for (index, path) in paths.iter().enumerate() {
+                if paths.len() > 1 {
+                    let mut fewer = paths.clone();
+                    fewer.remove(index);
+                    push(fewer, filter.clone());
+                }
+                for simpler in path_candidates(path) {
+                    let mut paths = paths.clone();
+                    paths[index] = simpler;
+                    push(paths, filter.clone());
+                }
+            }
+        }
+        Expr::Agg { name, distinct, arg: Some(arg) } => {
+            result.extend(expr_candidates(arg).into_iter().map(|arg| Expr::Agg { name: name.clone(), distinct: *distinct, arg: Some(Box::new(arg)) }));
+        }
+        _ => {}
     }
     result
 }

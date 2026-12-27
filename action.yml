@@ -1,0 +1,122 @@
+name: graphfuzz
+description: Fuzz what a pull request to a graph query engine changes, and comment the wrong answers and crashes it finds.
+branding: {icon: share-2, color: purple}
+
+# Run it on `pull_request`, never on `pull_request_target`: it builds and runs the pull request's code. A pull request
+# from a fork gets no secrets and may not comment; graphfuzz then picks features by name, and the step's summary has
+# the comment.
+inputs:
+  config:
+    description: graphfuzz's configuration, with the engine built from this pull request under test.
+    default: graphfuzz.yml
+  corpus:
+    description: The directory of known bugs, which are replayed first and not reported again.
+    default: graphfuzz-corpus
+  base:
+    description: The commit the change is compared with. The checkout needs the history back to it (fetch-depth 0).
+    default: ${{ github.event.pull_request.base.sha }}
+  budget:
+    description: How long to fuzz, as 5m or 1h.
+    default: 10m
+  anthropic-api-key:
+    description: >-
+      Lets Claude aim the fuzzer, in one call of about 10,000 tokens however large the change is, and none for a change
+      of tests or documents. Without it graphfuzz focuses on the features that the changed code names.
+    default: ""
+  model:
+    description: The Claude model that reads the diff.
+    default: claude-opus-5-5
+  graphify:
+    description: The version of Graphify that maps what the changed functions are called from; empty for no map.
+    default: 0.9.134
+  cargo-args:
+    description: How to build graphfuzz, to choose the engines compiled in.
+    default: --no-default-features --features claude
+  comment:
+    description: Whether to comment on the pull request (needs pull-requests write).
+    default: "true"
+  fail:
+    description: Whether new bugs fail the step.
+    default: "true"
+  github-token:
+    description: Writes the comment.
+    default: ${{ github.token }}
+
+outputs:
+  regressed:
+    description: Whether anything new was found.
+    value: ${{ steps.fuzz.outputs.regressed }}
+
+runs:
+  using: composite
+  steps:
+    - name: Build graphfuzz
+      shell: bash
+      env:
+        CARGO_ARGS: ${{ inputs.cargo-args }}
+      # CARGO_ARGS is several words.
+      run: cargo build --release --manifest-path "$GITHUB_ACTION_PATH/Cargo.toml" --target-dir "$RUNNER_TEMP/graphfuzz" $CARGO_ARGS
+
+    - name: Install Graphify
+      if: inputs.graphify != ''
+      shell: bash
+      env:
+        GRAPHIFY: ${{ inputs.graphify }}
+      # Without it the fuzzer is aimed less well, which is no reason to fail.
+      run: |
+        python3 -m venv "$RUNNER_TEMP/graphify" && "$RUNNER_TEMP/graphify/bin/pip" install --quiet "graphifyy==$GRAPHIFY" \
+          || echo "::warning::Graphify could not be installed; the callers of the changed code are unknown."
+
+    - name: Fuzz the change
+      id: fuzz
+      shell: bash
+      env:
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
+        CONFIG: ${{ inputs.config }}
+        CORPUS: ${{ inputs.corpus }}
+        BASE: ${{ inputs.base }}
+        BUDGET: ${{ inputs.budget }}
+        GRAPHIFY: ${{ inputs.graphify }}
+        MODEL: ${{ inputs.model }}
+      run: |
+        ask=(--model "$MODEL")
+        graphify=""
+        if [ -n "$GRAPHIFY" ] && [ -x "$RUNNER_TEMP/graphify/bin/graphify" ]; then graphify="'$RUNNER_TEMP/graphify/bin/graphify'"; fi
+        if [ -z "$ANTHROPIC_API_KEY" ]; then ask=(--no-llm); unset ANTHROPIC_API_KEY; fi
+        comment="$RUNNER_TEMP/graphfuzz-comment.md"
+        rm -f "$comment"
+        status=0
+        "$RUNNER_TEMP/graphfuzz/release/graphfuzz" diff-fuzz --config "$CONFIG" --corpus "$CORPUS" --base "$BASE" \
+          --budget "$BUDGET" --graphify "$graphify" --comment "$comment" "${ask[@]}" > /dev/null || status=$?
+        if [ -f "$comment" ]; then cat "$comment" >> "$GITHUB_STEP_SUMMARY"; fi
+        # 3 means new bugs; anything else but 0 means graphfuzz could not do its work.
+        case $status in
+          0) echo "regressed=false" >> "$GITHUB_OUTPUT" ;;
+          3) echo "regressed=true" >> "$GITHUB_OUTPUT" ;;
+          *) exit "$status" ;;
+        esac
+
+    - name: Comment
+      if: inputs.comment == 'true' && github.event.pull_request.head.repo.full_name == github.repository
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR: ${{ github.event.pull_request.number }}
+      run: |
+        comment="$RUNNER_TEMP/graphfuzz-comment.md"
+        [ -f "$comment" ] || exit 0
+        # One comment per pull request, replaced on every push.
+        old=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
+          --jq '.[] | select(.user.type == "Bot" and (.body | startswith("<!-- graphfuzz -->"))) | .id' | head -n 1)
+        if [ -n "$old" ]; then
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$old" -F body=@"$comment" > /dev/null
+        else
+          gh api --method POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F body=@"$comment" > /dev/null
+        fi
+
+    - name: Fail on new bugs
+      if: inputs.fail == 'true' && steps.fuzz.outputs.regressed == 'true'
+      shell: bash
+      run: |
+        echo "::error::graphfuzz found new bugs; see the step summary."
+        exit 1

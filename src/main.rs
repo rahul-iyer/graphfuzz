@@ -2,51 +2,121 @@
 //! Cypher 25, openCypher, ...), runs them on every configured engine, and reports where engines disagree
 //! with the reference engine or with themselves.
 
+mod acp;
+#[cfg(feature = "age")]
+mod age;
 mod ast;
+mod bolt;
 mod check;
 mod config;
+mod corpus;
 mod derive;
+mod diff_fuzz;
 mod engine;
+mod falkor;
 mod features;
 mod g4;
 mod generate;
 mod grammar_run;
+mod guard;
+mod impact;
+mod mcp;
 mod neo;
+mod parse;
+mod plan;
 mod profile;
 mod reduce;
 mod render;
 mod report;
 mod rewrite;
 mod rng;
+mod runner;
 mod schema;
+mod scorecard;
+mod shrink;
+mod spanner;
 #[cfg(test)]
 mod tests;
 mod truth;
 mod value;
 mod worker;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
-use check::{CaseResult, Checker, Reduced, Slot, Verdict, same_failure, signature};
-use config::{FileConfig, Weights};
-use engine::Outcome;
-use generate::{Config, FEATURES, Gen, Generated, IMPLEMENTATION_DEFINED};
+use config::FileConfig;
+use generate::{Config, FEATURES, Gen, IMPLEMENTATION_DEFINED};
 use profile::Profile;
-use schema::Schema;
-use value::multiset;
+use runner::{Extra, Options, REGRESSION, Schemas, connect_all, features_named};
 
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+/// What `run` takes beside its configuration.
+#[derive(Args, Clone, Debug)]
+struct RunArgs {
+    /// Overrides the configuration's seed, which also decides a random schema and its fixture.
+    #[arg(long)]
+    seed: Option<u64>,
+    /// Workers running at once; overrides the configuration's.
+    #[arg(long)]
+    jobs: Option<usize>,
+    /// Keep starting rounds with new schemas until this much time has passed: 60s, 10m, 8h.
+    #[arg(long, value_parser = duration)]
+    budget: Option<Duration>,
+    /// With --budget, stop after a round once this many new bugs are found.
+    #[arg(long)]
+    max_new_bugs: Option<usize>,
+    /// Also check these queries, one per line: GQL text, or JSON as {"gql": "...", "cypher": "..."}.
+    #[arg(long)]
+    extra_queries: Option<PathBuf>,
+    /// Bugs already known: an earlier run's bugs.json, or a corpus directory.
+    #[arg(long)]
+    baseline: Option<PathBuf>,
+    /// Count only a bug of the same id as known, not one whose query has a known bug's features and more.
+    #[arg(long)]
+    strict_baseline: bool,
+    /// Write each new bug to this directory, for replay.
+    #[arg(long)]
+    corpus: Option<PathBuf>,
+    /// Features or groups to use wherever the generator can, comma-separated.
+    #[arg(long, value_delimiter = ',')]
+    focus: Vec<String>,
+    /// Also check this GQL query first; may be repeated.
+    #[arg(long = "query")]
+    queries: Vec<String>,
+    /// Print the outcome as JSON on stdout.
+    #[arg(long)]
+    json: bool,
+}
+
+impl From<RunArgs> for Options {
+    fn from(args: RunArgs) -> Options {
+        let RunArgs { seed, jobs, budget, max_new_bugs, extra_queries, baseline, strict_baseline, corpus, focus, queries, json } = args;
+        let queries = queries.into_iter().map(Extra::Text).collect();
+        Options { seed, jobs, budget, max_new_bugs, extra_queries, baseline, strict_baseline, corpus, focus, queries, json, ..Options::default() }
+    }
+}
+
+/// `90`, `90s`, `10m` or `8h`.
+fn duration(text: &str) -> Result<Duration, String> {
+    let digits = text.trim_end_matches(char::is_alphabetic);
+    let unit = match &text[digits.len()..] {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        other => return Err(format!("unknown unit '{other}' (s, m, h)")),
+    };
+    digits.parse::<u64>().map(|count| Duration::from_secs(count * unit)).map_err(|error| error.to_string())
 }
 
 #[derive(Subcommand)]
@@ -70,13 +140,32 @@ enum Command {
     },
     /// List the features and feature groups the configuration can name.
     Features,
-    /// Run generated queries on the configured engines and write a report.
+    /// Run generated queries on the configured engines and write a report. With --baseline, exits 3 if it finds a
+    /// bug the baseline does not have.
     Run {
         #[arg(long, default_value = "config.yml")]
         config: PathBuf,
-        /// Overrides the configuration's seed, which also decides a random schema and its fixture.
+        #[command(flatten)]
+        options: RunArgs,
+    },
+    /// Run every bug of a corpus again, each on its own small graph. Exits 3 if a bug marked fixed fails again.
+    Replay {
+        #[arg(long, default_value = "config.yml")]
+        config: PathBuf,
+        /// The directory of bug files.
+        #[arg(long, default_value = "corpus")]
+        corpus: PathBuf,
+        /// Only bugs of these engines, comma-separated.
         #[arg(long)]
-        seed: Option<u64>,
+        engines: Option<String>,
+        /// Mark the bugs that no longer fail as fixed, and those that do as open.
+        #[arg(long)]
+        update: bool,
+        #[arg(long, default_value_t = 8)]
+        jobs: usize,
+        /// Print the results as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Run one query on the configured engines over the seed's fixture and print every answer.
     Repro {
@@ -94,6 +183,86 @@ enum Command {
         /// Overrides the configuration's seed, which also decides a random schema and its fixture.
         #[arg(long)]
         seed: Option<u64>,
+    },
+    /// Check one query with every oracle over the seed's graph, and print what each engine made of it. Exits 3 if an
+    /// engine fails.
+    Check {
+        #[arg(long, default_value = "config.yml")]
+        config: PathBuf,
+        #[arg(long)]
+        gql: String,
+        /// The query for Cypher engines, where graphfuzz cannot translate the GQL text.
+        #[arg(long)]
+        cypher: Option<String>,
+        #[arg(long)]
+        seed: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fuzz what a change to an engine touches: a model reads the diff once and picks features and queries, the corpus
+    /// is replayed, and what is new becomes a comment for the pull request. Exits 3 if something is.
+    DiffFuzz {
+        #[arg(long, default_value = "config.yml")]
+        config: PathBuf,
+        /// The engine's repository.
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// The commit or branch the change starts from.
+        #[arg(long, default_value = "origin/main")]
+        base: String,
+        /// Read this diff instead of asking git.
+        #[arg(long)]
+        diff: Option<PathBuf>,
+        /// Use this plan (an earlier run's plan.json) instead of asking a model.
+        #[arg(long)]
+        plan: Option<PathBuf>,
+        /// Ask this shell command, which reads the prompt on stdin and prints JSON, instead of the Claude API.
+        #[arg(long)]
+        llm_command: Option<String>,
+        /// Ask a coding agent on this machine instead, with the login it has: claude, codex, antigravity, or the
+        /// command that starts another agent's ACP server.
+        #[arg(long, conflicts_with_all = ["llm_command", "plan", "no_llm"])]
+        agent: Option<String>,
+        /// The model to ask: claude-opus-5-5 when omitted, or with --agent, the agent's own choice.
+        #[arg(long)]
+        model: Option<String>,
+        /// Ask no model: focus on the features the diff names.
+        #[arg(long)]
+        no_llm: bool,
+        /// Graphify's graph.json of the engine's source, which tells what a changed function is reached from.
+        #[arg(long)]
+        code_graph: Option<PathBuf>,
+        /// Without --code-graph, the command that runs Graphify to build one, once per commit; empty for none.
+        #[arg(long, default_value = "graphify")]
+        graphify: String,
+        /// Bugs already known, to replay first.
+        #[arg(long, default_value = "corpus")]
+        corpus: PathBuf,
+        #[arg(long)]
+        seed: Option<u64>,
+        #[arg(long, value_parser = duration, default_value = "10m")]
+        budget: Duration,
+        #[arg(long)]
+        max_new_bugs: Option<usize>,
+        /// Where to write the comment; comment.md in the output directory when omitted.
+        #[arg(long)]
+        comment: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Serve the fuzzer to coding agents over the Model Context Protocol, on stdin and stdout.
+    Mcp {
+        #[arg(long, default_value = "config.yml")]
+        config: PathBuf,
+    },
+    /// Turn the results of runs into a table of features and engines: scorecard.md, .html and .json.
+    Scorecard {
+        /// Output directories of runs; engines of all of them share one table.
+        #[arg(default_value = "runs/latest")]
+        runs: Vec<PathBuf>,
+        /// Where to write; the first run's directory when omitted.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Run only the configured grammars' systematic sentences.
     Grammar {
@@ -154,13 +323,112 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Run { config, seed } => run(&config, seed),
+        Command::Run { config, options } => {
+            let options = Options::from(options);
+            let summary = runner::run(&config, &options)?;
+            if options.json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            }
+            if options.baseline.is_some() && summary.regressed() {
+                std::process::exit(REGRESSION);
+            }
+            Ok(())
+        }
+        Command::Replay { config, corpus, engines, update, jobs, json } => {
+            let results = runner::replay(&config, &corpus, named(engines).as_ref(), jobs, update)?;
+            let regressed = results.iter().any(|result| result.was == corpus::Status::Fixed && result.now == "fails");
+            if json {
+                println!("{}", serde_json::to_string_pretty(&results)?);
+            } else {
+                for result in &results {
+                    println!("{:8} {} ({}): {}", result.now, result.id, result.oracle, result.query);
+                }
+                let count = |now: &str| results.iter().filter(|result| result.now == now).count();
+                println!("{} bugs: {} fail, {} pass", results.len(), count("fails"), count("passes"));
+            }
+            if regressed {
+                std::process::exit(REGRESSION);
+            }
+            Ok(())
+        }
+        Command::Check { config, gql, cypher, seed, json } => {
+            let query = if cypher.is_some() { Extra::Query { gql, cypher, note: None } } else { Extra::Text(gql) };
+            let summary = runner::run(&config, &Options { seed, jobs: Some(1), queries: vec![query], only_given: true, json, ..Options::default() })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                print_checked(&summary);
+            }
+            if summary.regressed() {
+                std::process::exit(REGRESSION);
+            }
+            Ok(())
+        }
+        Command::DiffFuzz {
+            config,
+            repo,
+            base,
+            diff,
+            plan,
+            llm_command,
+            agent,
+            model,
+            no_llm,
+            code_graph,
+            graphify,
+            corpus,
+            seed,
+            budget,
+            max_new_bugs,
+            comment,
+            json,
+        } => {
+            let settings = diff_fuzz::Settings {
+                config,
+                repo,
+                base,
+                diff,
+                plan,
+                llm_command,
+                agent,
+                model,
+                no_llm,
+                code_graph,
+                graphify,
+                corpus,
+                seed,
+                budget,
+                max_new_bugs,
+                comment,
+            };
+            let outcome = diff_fuzz::run(&settings)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+            } else {
+                println!("{}", outcome.comment);
+            }
+            if outcome.regressed() {
+                std::process::exit(REGRESSION);
+            }
+            Ok(())
+        }
+        Command::Mcp { config } => mcp::serve(&mcp::absolute(&config)?),
+        Command::Scorecard { runs, out } => {
+            let card = scorecard::Scorecard::load(&runs)?;
+            let out = out.unwrap_or_else(|| runs[0].clone());
+            fs::create_dir_all(&out)?;
+            fs::write(out.join("scorecard.md"), card.markdown())?;
+            fs::write(out.join("scorecard.html"), card.html())?;
+            fs::write(out.join("scorecard.json"), serde_json::to_string_pretty(&card)? + "\n")?;
+            println!("wrote {}, .html and .json", out.join("scorecard.md").display());
+            Ok(())
+        }
         Command::Grammar { config } => {
             let file = FileConfig::load(Some(&config))?;
             fs::create_dir_all(&file.out)?;
-            let schema = file.schema.build(false)?;
-            let mut slots = connect_all(&file, &config, &schema)?;
-            grammar_run::run_grammars(&file, &mut slots, &schema, &file.out)
+            let schemas = Schemas::of(&file, &config)?;
+            let mut slots = connect_all(&file, &config, &schemas, 0)?;
+            grammar_run::run_grammars(&file, &mut slots, &schemas, &file.out)
         }
         Command::Sentences { config, grammar, count, rule } => {
             let file = FileConfig::load(Some(&config))?;
@@ -202,18 +470,18 @@ fn main() -> Result<()> {
         }
         Command::Repro { config, gql, cypher, engines, seed } => {
             let file = FileConfig::load_seeded(Some(&config), seed)?;
-            let only: Option<BTreeSet<String>> = engines.map(|names| names.split(',').map(|name| name.trim().to_string()).collect());
-            let schema = file.schema.build(false)?;
-            let mut slots = connect_all(&file, &config, &schema)?;
+            let only = named(engines);
+            let schemas = Schemas::of(&file, &config)?;
+            let mut slots = connect_all(&file, &config, &schemas, 0)?;
             for slot in &mut slots {
                 if only.as_ref().is_some_and(|only| !only.contains(&slot.name)) {
                     continue;
                 }
                 let text = if slot.profile.name == "gql" { gql.clone() } else { cypher.clone().unwrap_or_else(|| gql.clone()) };
                 match slot.engine.read(&format!("{}{}", slot.profile.prefix, text))? {
-                    Outcome::Rows { columns, rows } => {
+                    engine::Outcome::Rows { columns, rows } => {
                         println!("{}: {} rows ({})", slot.name, rows.len(), columns.join(", "));
-                        for key in multiset(&rows) {
+                        for key in value::multiset(&rows) {
                             println!("  {key}");
                         }
                     }
@@ -225,275 +493,26 @@ fn main() -> Result<()> {
     }
 }
 
-fn features_named(names: &[String]) -> BTreeSet<&'static str> {
-    FEATURES.iter().map(|(feature, _)| *feature).filter(|feature| names.iter().any(|name| name == feature)).collect()
-}
-
-/// Connects every enabled engine, loads the fixture into each, and checks that they all hold the same graph.
-fn connect_all(file: &FileConfig, config_path: &Path, schema: &Schema) -> Result<Vec<Slot>> {
-    let base = config_path.parent().unwrap_or(Path::new(".")).to_path_buf();
-    let timeout = Duration::from_millis(file.timeout_ms);
-    let undirected = file.schema.build(true)?;
-    let mut slots = Vec::new();
-    for (name, config) in &file.engines {
-        if !config.enabled {
-            continue;
-        }
-        if !engine::compiled_in(&config.connector) {
-            if file.reference.as_deref() == Some(name.as_str()) {
-                bail!("the reference engine '{name}' needs the {} feature; rebuild with --features {0}", config.connector);
-            }
-            eprintln!("skipping {name}: built without the {} feature (rebuild with --features {0})", config.connector);
-            continue;
-        }
-        let profile = Profile::load(&config.dialect, &base, &config.supported, &config.unsupported, config.syntax.as_ref())?;
-        let mut engine = engine::connect(name, config, &base, timeout)?;
-        engine.setup(schema, &undirected, file.seed, &profile)?;
-        let different_edges = match config.match_mode.as_deref() {
-            None => profile.name != "gql",
-            Some("different_edges") => true,
-            Some("repeatable_elements") => false,
-            Some(other) => bail!("engine {name}: unknown match_mode '{other}' (different_edges, repeatable_elements)"),
-        };
-        // A variant whose settings the engine rejects would silently check nothing.
-        for (variant_name, variant) in &config.variants {
-            let probe = check::with_options(&format!("{}MATCH (n) RETURN count(*) AS c0", profile.prefix), &profile.prefix, &variant.options);
-            if let Outcome::Error(message) = engine.read_with(&variant.before, &probe, &variant.after)? {
-                bail!("engine {name}: variant {variant_name} fails: {message}");
-            }
-        }
-        slots.push(Slot {
-            name: name.clone(),
-            engine,
-            profile,
-            metamorphic: config.metamorphic && file.checks.metamorphic,
-            undirected_graph: config.connector == "duckgql",
-            variants: config.variants.clone().into_iter().collect(),
-            different_edges,
-        });
-    }
-    if slots.is_empty() {
-        bail!("no engine is enabled");
-    }
-    let mut first: Option<(String, Vec<Vec<String>>)> = None;
-    for slot in &mut slots {
-        let mut digests = Vec::new();
-        for digest in check::digest_queries(schema) {
-            match slot.engine.read(&format!("{}{}", slot.profile.prefix, digest))? {
-                Outcome::Rows { rows, .. } => digests.push(multiset(&rows)),
-                other => bail!("{}: reading back the fixture failed: {other:?}\n{digest}", slot.name),
-            }
-        }
-        match &first {
-            None => first = Some((slot.name.clone(), digests)),
-            Some((name, expected)) if *expected != digests => bail!("{} and {} hold different fixtures", name, slot.name),
-            Some(_) => {}
-        }
-    }
-    Ok(slots)
-}
-
-/// A phase of a run: which queries it generates, on which engines, against which reference.
-struct Phase {
-    name: String,
-    config: Config,
-    count: usize,
-    targets: Vec<usize>,
-    reference: Option<usize>,
-}
-
-fn run(config_path: &Path, seed: Option<u64>) -> Result<()> {
-    let file = FileConfig::load_seeded(Some(config_path), seed)?;
-    fs::create_dir_all(&file.out)?;
-    let started = Instant::now();
-    let compared = file.schema.build(false)?.with_values(file.seed);
-    let undirected = file.schema.build(true)?.with_values(file.seed);
-    eprintln!("seed {}; repeat this run with --seed {0}\nschema:\n{}", file.seed, undirected.describe());
-    let weights = file.weights()?;
-    let mut slots = connect_all(&file, config_path, &compared)?;
-    let names: Vec<String> = slots.iter().map(|slot| slot.name.clone()).collect();
-    let reference = file.reference.as_ref().and_then(|name| names.iter().position(|candidate| candidate == name));
-    let targets: Vec<usize> = (0..slots.len()).filter(|index| Some(*index) != reference).collect();
-    let undirected_targets: Vec<usize> = targets.iter().copied().filter(|index| slots[*index].undirected_graph).collect();
-    let mut reference_unsupported: BTreeSet<&'static str> = reference.map(|index| features_named(&slots[index].profile.unsupported)).unwrap_or_default();
-    reference_unsupported.extend(IMPLEMENTATION_DEFINED);
-
-    let mut phases = Vec::new();
-    for feature in file.isolated_features()? {
-        let undirected_feature = feature.contains("undirected");
-        phases.push(Phase {
-            name: format!("isolate:{feature}"),
-            config: Config { exclude: BTreeSet::new(), undirected: undirected_feature, isolate: Some(feature.to_string()), weights: Weights::default() },
-            count: file.phases.isolate,
-            targets: if undirected_feature { undirected_targets.clone() } else { targets.clone() },
-            reference: if undirected_feature { None } else { reference },
-        });
-    }
-    // The compare budget is split among the engines under test. Each share is generated for what both the
-    // reference and that engine can express, so an engine whose dialect lacks much of the other's is not
-    // left with the few queries it can run, and runs on every engine that can express it.
-    let shares = targets.len().max(1);
-    for share in 0..shares {
-        let mut exclude = reference_unsupported.clone();
-        let name = match targets.get(share) {
-            Some(&target) if targets.len() > 1 => {
-                exclude.extend(features_named(&slots[target].profile.unsupported));
-                format!("compare:{}", slots[target].name)
-            }
-            Some(&target) => {
-                exclude.extend(features_named(&slots[target].profile.unsupported));
-                "compare".to_string()
-            }
-            None => "compare".to_string(),
-        };
-        phases.push(Phase {
-            name,
-            config: Config { exclude, undirected: false, isolate: None, weights: weights.clone() },
-            count: file.phases.compare / shares + usize::from(share < file.phases.compare % shares),
-            targets: targets.clone(),
-            reference,
-        });
-    }
-    phases.push(Phase {
-        name: "explore".to_string(),
-        config: Config { exclude: BTreeSet::new(), undirected: true, isolate: None, weights: weights.clone() },
-        count: if undirected_targets.is_empty() { 0 } else { file.phases.explore },
-        targets: undirected_targets.clone(),
-        reference: None,
-    });
-
-    let mut results: Vec<CaseResult> = Vec::new();
-    // Each case's query and its phase, for reduction afterwards.
-    let mut cases: Vec<(Generated, usize)> = Vec::new();
-    let total: usize = phases.iter().map(|phase| phase.count).sum();
-    for (phase_index, phase) in phases.iter().enumerate() {
-        if phase.count == 0 || phase.targets.is_empty() {
-            continue;
-        }
-        let schema = if phase.config.undirected { &undirected } else { &compared };
-        for slot in slots.iter_mut() {
-            slot.engine.use_undirected(phase.config.undirected);
-        }
-        let mut generator = Gen::new(file.seed.wrapping_mul(1_000_003).wrapping_add(phase_index as u64), schema, &phase.config);
-        let mut checker = Checker { slots: &mut slots, reference: phase.reference, schema };
-        for _ in 0..phase.count {
-            let generated = generator.generate();
-            let result = checker.check(results.len(), &phase.name, &generated, &phase.targets)?;
-            results.push(result);
-            cases.push((generated, phase_index));
-            if results.len().is_multiple_of(100) {
-                let wrong = results
-                    .iter()
-                    .flat_map(|case| case.verdicts.values())
-                    .filter(|verdict| matches!(verdict, Verdict::Mismatch { .. } | Verdict::Metamorphic { .. }))
-                    .count();
-                eprintln!("{}/{} cases, {} wrong answers, {:.0}s", results.len(), total, wrong, started.elapsed().as_secs_f64());
-            }
-        }
-    }
-    if file.checks.reduce {
-        reduce_failures(&mut results, &cases, &phases, &mut slots, &compared, &undirected, file.checks.reduce_budget)?;
-    }
-    let mut jsonl = fs::File::create(file.out.join("results.jsonl"))?;
-    for result in &results {
-        serde_json::to_writer(&mut jsonl, result)?;
-        jsonl.write_all(b"\n")?;
-    }
-    let restarts: Vec<String> =
-        slots.iter().filter(|slot| slot.engine.restarts() > 0).map(|slot| format!("{} {}", slot.name, slot.engine.restarts())).collect();
-    let header = format!(
-        "Seed {}; {} cases in {:.0}s; reference {}; worker restarts: {}. Repeat with `graphfuzz run --seed {0}`.\n\nSchema:\n\n{}\n\nConfiguration:\n\n```yaml\n{}```",
-        file.seed,
-        results.len(),
-        started.elapsed().as_secs_f64(),
-        file.reference.as_deref().unwrap_or("none"),
-        if restarts.is_empty() { "none".to_string() } else { restarts.join(", ") },
-        undirected.describe(),
-        file.raw
-    );
-    let mut target_names: Vec<String> = targets.iter().map(|index| names[*index].clone()).collect();
-    // A reference that checks itself has its own section.
-    if let Some(index) = reference
-        && slots[index].metamorphic
-    {
-        target_names.push(names[index].clone());
-    }
-    let reference_profile = reference.map(|index| (names[index].as_str(), &slots[index].profile));
-    let markdown = report::markdown(&results, &header, &target_names, reference_profile);
-    fs::write(file.out.join("report.md"), &markdown)?;
-    eprintln!("wrote {} and {}", file.out.join("report.md").display(), file.out.join("results.jsonl").display());
-    if file.phases.grammar && !file.grammars.is_empty() {
-        for slot in slots.iter_mut() {
-            slot.engine.use_undirected(false);
-        }
-        grammar_run::run_grammars(&file, &mut slots, &compared, &file.out)?;
-    }
-    Ok(())
-}
-
-/// The key a failure is grouped under for one engine; one case of each group is reduced.
-fn failure_group(result: &CaseResult, verdict: &Verdict) -> Option<String> {
-    let tags = || result.tags.iter().copied().collect::<Vec<_>>().join(",");
-    Some(match verdict {
-        // A feature run alone gets its own group, so a catch-all message still yields one example per feature.
-        Verdict::TargetRejects { message, .. } | Verdict::TargetOnlyError { message, .. } if result.phase.starts_with("isolate:") => {
-            format!("error:{}:{}", result.phase, signature(message))
-        }
-        Verdict::TargetRejects { message, .. } | Verdict::TargetOnlyError { message, .. } => format!("error:{}", signature(message)),
-        Verdict::Metamorphic { oracle, .. } => format!("oracle:{oracle}:{}", tags()),
-        Verdict::Mismatch { .. } => format!("mismatch:{}", tags()),
-        Verdict::MatchMode { .. } => "match_mode".to_string(),
-        Verdict::Crash(_) => "crash".to_string(),
-        Verdict::Timeout => "timeout".to_string(),
-        _ => return None,
-    })
-}
-
-/// Shrinks the shortest case of each engine's failure groups to a query that still fails the same way.
-fn reduce_failures(
-    results: &mut [CaseResult],
-    cases: &[(Generated, usize)],
-    phases: &[Phase],
-    slots: &mut [Slot],
-    compared: &Schema,
-    undirected: &Schema,
-    budget: usize,
-) -> Result<()> {
-    let mut representatives: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for (index, result) in results.iter().enumerate() {
+/// Each engine's verdict on the queries `check` was given, and the bugs they came to.
+fn print_checked(summary: &runner::Summary) {
+    for result in &summary.given {
         for (engine, verdict) in &result.verdicts {
-            if let Some(group) = failure_group(result, verdict) {
-                let best = representatives.entry((engine.clone(), group)).or_insert(index);
-                if results[*best].gql.len() > result.gql.len() {
-                    *best = index;
-                }
+            let verified = if result.verified.contains(engine) { ", the answer computed from the data" } else { "" };
+            println!("{engine}: {}{verified}", verdict.name());
+            if let check::Verdict::Unsupported(what) = verdict {
+                println!("  its dialect lacks {}", what.join(", "));
             }
         }
     }
-    let started = Instant::now();
-    eprintln!("reducing {} failure groups", representatives.len());
-    for ((engine, _), index) in representatives {
-        let (generated, phase_index) = &cases[index];
-        let phase = &phases[*phase_index];
-        let Some(target) = slots.iter().position(|slot| slot.name == engine) else { continue };
-        let schema = if phase.config.undirected { undirected } else { compared };
-        for slot in slots.iter_mut() {
-            slot.engine.use_undirected(phase.config.undirected);
-        }
-        let original = results[index].verdicts[&engine].clone();
-        let mut checker = Checker { slots: &mut *slots, reference: phase.reference, schema };
-        let reduced = reduce::reduce(&generated.query, budget, |candidate| {
-            let candidate =
-                Generated { query: candidate.clone(), tags: features::of(candidate), mutation: generated.mutation, partition: generated.partition.clone() };
-            match checker.check_one(target, &candidate) {
-                Ok(verdict) => same_failure(&original, &verdict),
-                Err(_) => false,
-            }
-        });
-        // In the engine's own dialect, so the reduced query can be run on it as it stands.
-        let query = render::render(&reduced, &slots[target].profile);
-        results[index].reduced.insert(engine, Reduced { query, features: features::of(&reduced).into_iter().collect() });
+    for text in &summary.texts {
+        println!("{}", serde_json::to_string_pretty(text).unwrap_or_default());
     }
-    eprintln!("reduced in {:.0}s", started.elapsed().as_secs_f64());
-    Ok(())
+    for bug in &summary.bugs {
+        println!("\n{}", bug.script().unwrap_or_else(|error| error.to_string()));
+    }
+}
+
+/// The names of a comma-separated list.
+fn named(list: Option<String>) -> Option<BTreeSet<String>> {
+    list.map(|names| names.split(',').map(|name| name.trim().to_string()).collect())
 }

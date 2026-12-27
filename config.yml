@@ -12,6 +12,10 @@ out: runs/latest
 # How long one statement may run before it is interrupted (milliseconds).
 timeout_ms: 10000
 
+# Workers that generate and check queries at once, each with its own embedded engines and its own connection to
+# remote ones. A run repeats for the same seed and number of jobs, as far as no time limit is met.
+jobs: 8
+
 # The graph every engine loads: node and edge types and their typed properties. Types are INT64, FLOAT64,
 # STRING, BOOL, DATE, LOCAL DATETIME, ZONED DATETIME, and DECIMAL; add NOT NULL for a required property.
 # Every node type needs `id: INT64 NOT NULL`, by which the fixture finds nodes. `count` is how many nodes of a
@@ -26,6 +30,15 @@ schema:
     properties: [0, 3]      # properties added to each node and edge type
     nodes: [3, 15]          # nodes of each type
     degree: [1, 3]          # edges of each type per node of its source type
+  # Gives each seed's graph some shapes and values that break planners. Every seed draws its own few, so one
+  # loud value does not colour every run. Remove `adversarial` for plain data.
+  adversarial:
+    # Cycles, cliques, self-loops, parallel edges, hubs, nodes without edges, node types without nodes, nodes with
+    # several labels, and properties that are always NULL.
+    motifs: [cycle, clique, self_loop, parallel, hub, isolated, empty_type, multi_label, all_null]
+    share: 0.35             # the chance that a seed has each shape
+    boundary: 0.15          # the chance that a property holds boundary values: 0, -0.0, '', quotes, leap days, ...
+    extreme: 0.25           # the chance that those include NaN, infinities and the 64-bit extremes
   nodes:
     Person:
       count: 12
@@ -92,19 +105,63 @@ engines:
     # not comparable; bounded ones are, and differences there are named as match_mode.
     unsupported: [remove_prop, log_fn, quant_star, quant_plus]
     syntax:
+      multi_label: false          # a node has one label
       # Ladybug has no localdatetime() or datetime(); it has TIMESTAMP and TIMESTAMP_TZ.
       literals: {local_datetime: "timestamp('{}')", zoned_datetime: "CAST('{}' AS TIMESTAMP_TZ)"}
+
+  # Engines graphfuzz reaches over the network, all off. Set enabled: true on one, and `reference: null` above to
+  # check it against itself and the computed answers only, which needs no Neo4j. `docker run` lines start each locally.
+
+  # docker run -d --restart unless-stopped -p 127.0.0.1:7688:7687 memgraph/memgraph --memory-limit=2048
+  # (without a limit, one unbounded trail over a dense graph can take the memory of the whole machine)
+  memgraph:
+    connector: bolt             # Neo4j too: url bolt://localhost:7687, dialect cypher25
+    dialect: memgraph
+    enabled: false
+    url: bolt://localhost:7688
+    allow_wipe: true            # loading the fixture deletes everything in the database
+    metamorphic: true
+
+  # docker run -d --rm -p 127.0.0.1:6390:6379 falkordb/falkordb
+  # Uses graphs named graphfuzz and graphfuzz:N only, and lifts the server's RESULTSET_SIZE until it restarts.
+  falkordb:
+    connector: falkordb
+    dialect: falkordb
+    enabled: false
+    url: redis://localhost:6390
+    metamorphic: true
+
+  # Apache AGE. Build with --features age. Uses the graph graphfuzz only.
+  # docker run -d --rm -p 127.0.0.1:5455:5432 -e POSTGRES_PASSWORD=graphfuzz -e POSTGRES_INITDB_ARGS=--locale=C apache/age
+  # (strings compare by the database collation, so it must be C, as in the other engines)
+  age:
+    connector: age
+    dialect: age
+    enabled: false
+    url: postgres://postgres:graphfuzz@localhost:5455/postgres
+    metamorphic: true
+
+  # Spanner Graph, over REST; reads only. The emulator needs no credentials; for Spanner itself use
+  # https://spanner.googleapis.com/v1/projects/P/instances/I and put an access token in SPANNER_TOKEN.
+  # docker run -d --rm -p 127.0.0.1:9120:9020 gcr.io/cloud-spanner-emulator/emulator
+  spanner:
+    connector: spanner
+    dialect: spanner
+    enabled: false
+    url: http://localhost:9120/v1/projects/graphfuzz/instances/graphfuzz
+    metamorphic: true
 
   # Amazon Neptune, or any endpoint that takes form-encoded openCypher over HTTP. It has no transactions,
   # so data-modifying cases are skipped. IAM-authenticated clusters need a signing proxy (headers can carry
   # other credentials).
-  # neptune:
-  #   connector: opencypher_http
-  #   dialect: opencypher
-  #   url: https://my-cluster.cluster-xxxx.us-east-1.neptune.amazonaws.com:8182/openCypher
-  #   headers: {}
-  #   allow_wipe: false         # must be true to load the fixture, which deletes all data
-  #   enabled: false
+  neptune:
+    connector: opencypher_http
+    dialect: neptune
+    enabled: false
+    url: https://my-cluster.cluster-xxxx.us-east-1.neptune.amazonaws.com:8182/openCypher
+    headers: {}
+    allow_wipe: false           # must be true to load the fixture, which deletes all data
+    metamorphic: true
 
 phases:
   # Queries per feature with only that feature on, over a fixed base query.
@@ -139,15 +196,24 @@ generator:
   #   - return_star
 
 checks:
-  # On engines with `metamorphic: true`: the answer counted from the fixture itself (ground truth), the
-  # engine's `variants`, and rewrites that must not change an answer: partitioning a filter, count(*),
-  # DISTINCT, A|A as A, reversing, splitting and unrolling paths, moving property maps into WHERE, a
-  # redundant node pattern, and NoREC's count of where a filter holds.
+  # On engines with `metamorphic: true`: the answer computed from the fixture itself (ground truth), the
+  # engine's `variants`, some 40 rewrites whose answers must relate to the original's, and for data
+  # modification the graph it leaves, isolation and rollback. The README lists them.
   metamorphic: true
   # Shrink one failing case per failure group to a minimal query.
   reduce: true
   # Variants tried per reduction.
   reduce_budget: 150
+  # How long shrinking one bug's data may take (milliseconds); 0 keeps the whole fixture.
+  shrink_ms: 20000
+  # Read query plans: features whose queries are planned in new ways are used more, and rewrites the planner turns
+  # back into the original are run less.
+  plans: true
+  # How many of the rewrites that apply to a query to run, chosen at random with those that change the plan first;
+  # 0 for all of them.
+  rewrites: 10
+  # How many queries are asked again with every property indexed and ids constrained to be unique; 0 for none.
+  index_queries: 200
 
 # Grammars whose every choice is tried: each alternative of each rule, each optional element present and
 # absent, each repetition 0, 1, and 2 times, and with `coverage: pairs` each alternative of every rule an

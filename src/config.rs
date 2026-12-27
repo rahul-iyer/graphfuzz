@@ -19,6 +19,8 @@ pub struct FileConfig {
     /// Where the report and the per-case results go, relative to the config file.
     pub out: PathBuf,
     pub timeout_ms: u64,
+    /// Workers that generate and check queries at once. A run repeats exactly for a seed and a number of jobs.
+    pub jobs: usize,
     /// The graph: node and edge types with typed properties.
     pub schema: SchemaConfig,
     /// The engine every other engine is compared against; none checks each engine against itself only.
@@ -72,6 +74,16 @@ pub struct Checks {
     pub reduce: bool,
     /// Variants tried per reduction.
     pub reduce_budget: usize,
+    /// How long shrinking one bug's data may take, in milliseconds; 0 keeps the whole fixture.
+    pub shrink_ms: u64,
+    /// Read query plans: to weigh features whose queries are planned in new ways, and to skip rewrites that the
+    /// planner turns back into the original.
+    pub plans: bool,
+    /// How many of the rewrites that apply to a query to run, chosen at random; 0 for all. Queries given with
+    /// --extra-queries always get all.
+    pub rewrites: usize,
+    /// How many queries are asked again with every property indexed; 0 for none.
+    pub index_queries: usize,
 }
 
 impl Default for FileConfig {
@@ -80,6 +92,7 @@ impl Default for FileConfig {
             seed: 1,
             out: PathBuf::from("runs/latest"),
             timeout_ms: 10_000,
+            jobs: 8,
             schema: SchemaConfig::social(),
             reference: Some("neo4j".to_string()),
             engines: default_engines(),
@@ -115,7 +128,7 @@ impl Default for GeneratorConfig {
 
 impl Default for Checks {
     fn default() -> Self {
-        Checks { metamorphic: true, reduce: true, reduce_budget: 150 }
+        Checks { metamorphic: true, reduce: true, reduce_budget: 150, shrink_ms: 20_000, plans: true, rewrites: 10, index_queries: 200 }
     }
 }
 

@@ -1,7 +1,7 @@
 //! Random query generation. Every optional construct is a named feature: the generator records the
 //! features each query uses, and an isolation run turns on one feature at a time over a fixed base.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::*;
 use crate::config::Weights;
@@ -118,6 +118,7 @@ pub const FEATURES: &[(&str, &str)] = &[
     ("exists_pattern", "EXISTS { pattern }"),
     ("exists_match", "EXISTS { MATCH ... }"),
     ("float_literal", "approximate number literals"),
+    ("special_float", "NaN and infinity literals"),
     ("string_literal", "string literals"),
     ("temporal_literal", "DATE and DATETIME literals"),
     ("decimal_literal", "exact decimal literals"),
@@ -209,7 +210,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
         ],
     ),
     ("exists", &["exists_pattern", "exists_match"]),
-    ("types", &["temporal_literal", "decimal_literal", "float_literal", "string_literal", "is_typed"]),
+    ("types", &["temporal_literal", "decimal_literal", "float_literal", "special_float", "string_literal", "is_typed"]),
     (
         "mutations",
         &[
@@ -280,10 +281,45 @@ pub struct Config {
 #[derive(Clone)]
 pub struct Generated {
     pub query: Query,
+    /// Data modifications run after `query` in the same transaction.
+    pub steps: Vec<Query>,
     pub tags: BTreeSet<&'static str>,
     pub mutation: bool,
     /// A predicate over the final scope, for the ternary logic partitioning oracle.
     pub partition: Option<Expr>,
+    /// Whether to check every rewrite that applies, not a sample: for queries a person or an agent chose.
+    pub thorough: bool,
+}
+
+impl Generated {
+    /// A case for these statements: one read query, or data modifications.
+    pub fn of(mut statements: Vec<Query>, partition: Option<Expr>) -> Generated {
+        let tags = statements.iter().flat_map(features::of).collect();
+        let mutation = statements.iter().any(modifies);
+        let query = statements.remove(0);
+        Generated { query, steps: statements, tags, mutation, partition, thorough: false }
+    }
+
+    /// Every statement of the case.
+    pub fn all(&self) -> impl Iterator<Item = &Query> {
+        std::iter::once(&self.query).chain(&self.steps)
+    }
+}
+
+/// Whether a statement modifies data.
+pub fn modifies(query: &Query) -> bool {
+    let linear = |linear: &Linear| {
+        linear.clauses.iter().any(|clause| match clause {
+            Clause::Insert(_) | Clause::Set(_) | Clause::Remove(_) | Clause::Delete { .. } => true,
+            Clause::Call { body, .. } => modifies(body),
+            _ => false,
+        })
+    };
+    match query {
+        Query::Linear(only) => linear(only),
+        Query::Composite(left, _, right) => modifies(left) || modifies(right),
+        Query::Next(parts) => parts.iter().any(linear),
+    }
 }
 
 pub struct Gen<'a> {
@@ -298,6 +334,8 @@ pub struct Gen<'a> {
     returned: Vec<Var>,
     /// Inside EXISTS, where neither engine takes path variables or path searches.
     in_exists: bool,
+    /// For each feature, how many queries used it and how many of those were planned in a new way.
+    novelty: BTreeMap<&'static str, (f64, f64)>,
 }
 
 fn feature_name(name: &str) -> &'static str {
@@ -316,6 +354,27 @@ impl<'a> Gen<'a> {
             next_id: 1000,
             returned: Vec::new(),
             in_exists: false,
+            novelty: BTreeMap::new(),
+        }
+    }
+
+    /// Learns whether a query with these features was planned in a way no query was before.
+    pub fn reward(&mut self, tags: &BTreeSet<&'static str>, novel: bool) {
+        for tag in tags.iter().copied().chain(std::iter::once("")) {
+            let (seen, new) = self.novelty.entry(tag).or_default();
+            // Older queries count less, so a feature whose plans have all been seen loses its lead.
+            *seen = *seen * 0.99 + 1.0;
+            *new = *new * 0.99 + if novel { 1.0 } else { 0.0 };
+        }
+    }
+
+    /// How much more often than its weight says to use a feature: its share of newly planned queries over that of
+    /// all queries, within bounds.
+    fn boost(&self, feature: &str) -> f64 {
+        let rate = |feature: &str| self.novelty.get(feature).map(|(seen, new)| (new + 1.0) / (seen + 2.0));
+        match (rate(feature), rate("")) {
+            (Some(own), Some(all)) => (own / all).clamp(0.5, 2.5),
+            _ => 1.0,
         }
     }
 
@@ -333,7 +392,10 @@ impl<'a> Gen<'a> {
             Some(target) => target == feature,
             None if weights.disabled.contains(feature) => false,
             None if weights.focus.contains(feature) => true,
-            None => self.rng.chance((probability * weights.multiplier(feature)).min(1.0)),
+            None => {
+                let chance = probability * weights.multiplier(feature) * self.boost(feature);
+                self.rng.chance(chance.min(1.0))
+            }
         };
         if yes {
             self.tags.insert(feature);
@@ -368,11 +430,18 @@ impl<'a> Gen<'a> {
         let allowed_mutation = MUTATIONS.iter().any(|kind| !weights.disabled.contains(kind) && weights.multiplier(kind) > 0.0);
         let share = weights.mutation_share;
         if isolated_mutation || (self.config.isolate.is_none() && (focused_mutation || (allowed_mutation && self.rng.chance(share)))) {
-            let query = self.mutation();
-            return Generated { tags: features::of(&query), query, mutation: true, partition: None };
+            // Alone, or as the first of a few in one transaction: each then works on what the last one left.
+            let count = if self.config.isolate.is_none() && self.rng.chance(0.35) { self.rng.range(2, 4) } else { 1 };
+            let statements = (0..count)
+                .map(|_| {
+                    self.scope.clear();
+                    self.mutation()
+                })
+                .collect();
+            return Generated { mutation: true, ..Generated::of(statements, None) };
         }
         let (query, partition) = self.read_query();
-        Generated { tags: features::of(&query), query, mutation: false, partition }
+        Generated { mutation: false, ..Generated::of(vec![query], partition) }
     }
 
     // ---------------------------------------------------------------- read queries
@@ -410,20 +479,9 @@ impl<'a> Gen<'a> {
         (Query::Linear(linear), partition)
     }
 
+    /// Whether splitting the rows below the RETURN in three splits its result in a way that can be put together.
     fn partitionable(&self, linear: &Linear) -> bool {
-        match &linear.tail {
-            Tail::Return(ret) => {
-                !ret.distinct
-                    && ret.limit.is_none()
-                    && ret.offset.is_none()
-                    && ret.group_by.is_empty()
-                    && match &ret.items {
-                        ReturnItems::Items(items) => !items.iter().any(|(expr, _)| contains_aggregate(expr)),
-                        ReturnItems::Star => true,
-                    }
-            }
-            _ => false,
-        }
+        matches!(&linear.tail, Tail::Return(ret) if ret.limit.is_none() && ret.offset.is_none())
     }
 
     fn returned_columns(&self, _linear: &Linear) -> Vec<Var> {
@@ -827,6 +885,17 @@ impl<'a> Gen<'a> {
             let excluded = if others.is_empty() { self.rng.pick(&self.schema.nodes).label } else { *self.rng.pick(&others) };
             label_expr = Some(LabelExpr::Not(Box::new(LabelExpr::Name(excluded.to_string()))));
             known = None;
+        } else if let Some(extra) = label.and_then(|label| self.schema.node(label).extra.first().copied())
+            && self.rng.chance(0.25)
+        {
+            // A label the type shares with others: alone it matches their nodes too.
+            let shared = LabelExpr::Name(extra.to_string());
+            if self.want("label_and", 0.5) {
+                label_expr = label_expr.map(|own| LabelExpr::And(Box::new(own), Box::new(shared)));
+            } else {
+                label_expr = Some(shared);
+                known = None;
+            }
         } else if let Some(name) = label
             && self.want("label_and", 0.02)
         {
@@ -846,7 +915,9 @@ impl<'a> Gen<'a> {
         let mut props = Vec::new();
         if self.want("property_map", 0.04) {
             // An id the label's nodes have, or one most labels have.
-            let most = known.map(|label| self.schema.node(label).count).unwrap_or_else(|| self.schema.nodes.iter().map(|node| node.count).min().unwrap_or(1));
+            let most = known
+                .map(|label| self.schema.node(label).count)
+                .unwrap_or_else(|| self.schema.nodes.iter().map(|node| node.count).filter(|count| *count > 0).min().unwrap_or(1));
             props.push(("id".to_string(), Expr::Lit(Lit::Int(self.rng.range(1, most.max(1))))));
         }
         let filter = if var.is_some() && self.want("element_where", 0.05) { Some(self.bool_expr(1)) } else { None };
@@ -1309,6 +1380,10 @@ impl<'a> Gen<'a> {
             })
             .flat_map(|(_, values)| values.iter())
             .collect();
+        // NaN and the infinities need a feature of their own; engines differ on whether text can write them.
+        let special = |value: &Lit| matches!(value, Lit::Float(value) if !value.is_finite());
+        let wanted = values.iter().any(|value| special(value)) && self.want("special_float", 0.3);
+        let values: Vec<&Lit> = values.into_iter().filter(|value| wanted || !special(value)).collect();
         if values.is_empty() { None } else { Some((*self.rng.pick(&values)).clone()) }
     }
 
@@ -1382,6 +1457,15 @@ impl<'a> Gen<'a> {
             Some(target) => feature_name(target),
             None => self.mutation_kind(&kinds),
         };
+        // The properties a statement may set: a schema may have none, and its data none of a type with literals.
+        let settable: Vec<(&'static str, &'static str, Ty)> = self
+            .schema
+            .nodes
+            .iter()
+            .flat_map(|node| node.props.iter().filter(|prop| !prop.required).map(move |prop| (node.label, prop.name, prop.ty)))
+            .filter(|(_, _, ty)| kind != "next_set" || self.literal_allowed(*ty))
+            .collect();
+        let kind = if settable.is_empty() && ["set_prop", "remove_prop", "next_set"].contains(&kind) { "insert_node" } else { kind };
         self.tags.insert(kind);
         let linear = |clauses: Vec<Clause>| Query::Linear(Linear { clauses, tail: Tail::None });
         match kind {
@@ -1472,8 +1556,15 @@ impl<'a> Gen<'a> {
             "set_prop" | "remove_prop" => {
                 // One node per row: Neo4j applies SET row by row, GQL from one snapshot, so a node matched by several
                 // rows would differ.
-                let label = self.rng.pick(&self.schema.nodes).label;
-                let node = self.node_pattern(Some(label), true);
+                let label = self.rng.pick(&settable).0;
+                let mut node = self.node_pattern(Some(label), true);
+                // The statement sets a property of this label, so the label must be known.
+                if !matches!(self.scope.last(), Some(Var { kind: Kind::Node(Some(_)), .. })) {
+                    node = NodePat { label: Some(LabelExpr::Name(label.to_string())), ..node };
+                    if let Some(var) = self.scope.last_mut() {
+                        var.kind = Kind::Node(Some(label));
+                    }
+                }
                 let filter = self.maybe_where();
                 let mut clauses = vec![Clause::Match {
                     optional: false,
@@ -1561,17 +1652,7 @@ impl<'a> Gen<'a> {
             }
             _ => {
                 // next_set: the statement after NEXT sets a property of the nodes the first one returned.
-                let candidates: Vec<(&'static str, &'static str, Ty)> = self
-                    .schema
-                    .nodes
-                    .iter()
-                    .flat_map(|node| node.props.iter().filter(|prop| !prop.required).map(move |prop| (node.label, prop.name, prop.ty)))
-                    .collect();
-                let (mut node_label, mut prop_name, mut prop_ty) = *self.rng.pick(&candidates);
-                if !self.literal_allowed(prop_ty) {
-                    let plain: Vec<_> = candidates.iter().copied().filter(|(_, _, ty)| !ty.temporal()).collect();
-                    (node_label, prop_name, prop_ty) = *self.rng.pick(&plain);
-                }
+                let (node_label, prop_name, prop_ty) = *self.rng.pick(&settable);
                 let path = PathPat {
                     var: None,
                     search: None,

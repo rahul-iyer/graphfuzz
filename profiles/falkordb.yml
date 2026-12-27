@@ -1,0 +1,6 @@
+# FalkorDB's Cypher.
+extends: opencypher
+name: falkordb
+syntax:
+  # FalkorDB has no zoned datetime; every literal graphfuzz writes is in UTC, and {wall} leaves the zone out.
+  literals: {zoned_datetime: "localdatetime('{wall}')"}

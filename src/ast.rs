@@ -5,7 +5,9 @@
 //! EXCEPT ALL, explicit NULLS ordering, ...), so some variants are only ever matched on.
 #![allow(dead_code)]
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Dir {
     Right,
     Left,
@@ -28,7 +30,7 @@ impl Dir {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum LabelExpr {
     Name(String),
     And(Box<LabelExpr>, Box<LabelExpr>),
@@ -37,7 +39,7 @@ pub enum LabelExpr {
     Wildcard,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum Quant {
     Fixed(u32),
     Range(u32, u32),
@@ -45,7 +47,7 @@ pub enum Quant {
     Star,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct NodePat {
     pub var: Option<String>,
     pub label: Option<LabelExpr>,
@@ -53,7 +55,7 @@ pub struct NodePat {
     pub filter: Option<Expr>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EdgePat {
     pub var: Option<String>,
     pub label: Option<LabelExpr>,
@@ -63,7 +65,7 @@ pub struct EdgePat {
     pub filter: Option<Expr>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum PathSearch {
     AnyShortest,
     AllShortest,
@@ -73,7 +75,7 @@ pub enum PathSearch {
     All,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum PathMode {
     Walk,
     Trail,
@@ -81,7 +83,7 @@ pub enum PathMode {
     Acyclic,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PathPat {
     pub var: Option<String>,
     pub search: Option<PathSearch>,
@@ -91,6 +93,11 @@ pub struct PathPat {
 }
 
 impl PathPat {
+    /// A path of one node.
+    pub fn node(start: NodePat) -> PathPat {
+        PathPat { var: None, search: None, mode: None, start, hops: vec![] }
+    }
+
     /// The same path walked from its last node to its first.
     pub fn reversed(&self) -> PathPat {
         let mut nodes = vec![self.start.clone()];
@@ -111,15 +118,16 @@ impl PathPat {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum MatchMode {
     RepeatableElements,
     DifferentEdges,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Lit {
     Int(i64),
+    #[serde(with = "float_text")]
     Float(f64),
     Str(String),
     Bool(bool),
@@ -139,7 +147,7 @@ impl Lit {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BinOp {
     Add,
     Sub,
@@ -157,7 +165,7 @@ pub enum BinOp {
     Xor,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Expr {
     Lit(Lit),
     Var(String),
@@ -194,33 +202,33 @@ pub enum Expr {
     Exists(Box<ExistsBody>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ExistsBody {
     Pattern(Vec<PathPat>, Option<Expr>),
     Match(Vec<PathPat>, Option<Expr>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum SetItem {
     Prop(String, String, Expr),
     Label(String, String),
     AllProps(String, Vec<(String, Expr)>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum RemoveItem {
     Prop(String, String),
     Label(String, String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OrderItem {
     pub expr: Expr,
     pub desc: bool,
     pub nulls: Option<bool>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Clause {
     Match { optional: bool, mode: Option<MatchMode>, paths: Vec<PathPat>, filter: Option<Expr> },
     Let(Vec<(String, Expr)>),
@@ -234,13 +242,13 @@ pub enum Clause {
     Delete { detach: bool, vars: Vec<String> },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ReturnItems {
     Star,
     Items(Vec<(Expr, Option<String>)>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Return {
     pub distinct: bool,
     pub items: ReturnItems,
@@ -250,20 +258,20 @@ pub struct Return {
     pub limit: Option<u32>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Tail {
     Return(Return),
     Finish,
     None,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Linear {
     pub clauses: Vec<Clause>,
     pub tail: Tail,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum SetOp {
     Union,
     UnionAll,
@@ -273,10 +281,49 @@ pub enum SetOp {
     Otherwise,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Query {
     Linear(Linear),
     Composite(Box<Query>, SetOp, Box<Query>),
     /// Statements chained with NEXT; each but the first reads the previous one's columns.
     Next(Vec<Linear>),
+}
+
+impl Return {
+    /// RETURN of these items, named c0, c1, ..., with nothing else.
+    pub fn of(items: Vec<Expr>) -> Return {
+        let items = items.into_iter().enumerate().map(|(index, item)| (item, Some(format!("c{index}")))).collect();
+        Return { distinct: false, items: ReturnItems::Items(items), group_by: vec![], order: vec![], offset: None, limit: None }
+    }
+}
+
+impl Expr {
+    pub fn agg(name: &str, arg: Option<Expr>) -> Expr {
+        Expr::Agg { name: name.to_string(), distinct: false, arg: arg.map(Box::new) }
+    }
+
+    pub fn bin(op: BinOp, left: Expr, right: Expr) -> Expr {
+        Expr::Bin(op, Box::new(left), Box::new(right))
+    }
+
+    pub fn negate(self) -> Expr {
+        Expr::Not(Box::new(self))
+    }
+
+    pub fn null_test(self) -> Expr {
+        Expr::IsNull(Box::new(self), false)
+    }
+}
+
+/// A double as text, since JSON has no NaN or infinity and corpus files keep both.
+pub mod float_text {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&format!("{value:?}"))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+        String::deserialize(deserializer)?.parse().map_err(serde::de::Error::custom)
+    }
 }

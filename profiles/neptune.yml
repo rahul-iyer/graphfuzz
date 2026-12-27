@@ -1,0 +1,8 @@
+# Amazon Neptune's openCypher, by its compliance page. Its endpoint has no transactions graphfuzz could roll back, so
+# data modification is skipped. Neptune has one datetime type, an instant.
+extends: opencypher
+name: neptune
+unsupported:
+  - power                     # neither ^ nor a function
+syntax:
+  literals: {date: "datetime('{}')", local_datetime: "datetime('{}Z')", zoned_datetime: "datetime('{}')"}

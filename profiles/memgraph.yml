@@ -1,0 +1,3 @@
+# Memgraph's Cypher.
+extends: opencypher
+name: memgraph

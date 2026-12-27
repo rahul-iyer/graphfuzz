@@ -1,0 +1,9 @@
+# Apache AGE's openCypher. It has no temporal types: dates and datetimes are ISO texts, which sort as they do.
+extends: opencypher
+name: age
+unsupported:
+  - label_and                 # a node has one label, and n:A is no predicate
+  - is_labeled
+syntax:
+  multi_label: false
+  literals: {date: "'{}'", local_datetime: "'{}'", zoned_datetime: "'{}'", special_float: "toFloat('{}')"}

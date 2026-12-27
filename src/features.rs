@@ -292,7 +292,7 @@ impl Found {
 
     fn expr(&mut self, expr: &Expr) {
         match expr {
-            Expr::Lit(Lit::Float(_)) => self.add("float_literal"),
+            Expr::Lit(Lit::Float(value)) => self.add(if value.is_finite() { "float_literal" } else { "special_float" }),
             Expr::Lit(Lit::Str(_)) => self.add("string_literal"),
             Expr::Lit(Lit::Decimal(_)) => self.add("decimal_literal"),
             Expr::Lit(literal) if literal.temporal() => self.add("temporal_literal"),

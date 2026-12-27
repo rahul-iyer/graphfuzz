@@ -1,5 +1,6 @@
 //! Result values from either engine, normalized so equal answers compare equal: every number is a
-//! double, and lists compare as multisets because aggregation order is unspecified.
+//! double, except integers too large for one, and lists compare as multisets because aggregation order is
+//! unspecified.
 
 use serde::{Deserialize, Serialize};
 
@@ -7,7 +8,9 @@ use serde::{Deserialize, Serialize};
 pub enum Val {
     Null,
     Bool(bool),
-    Num(f64),
+    Num(#[serde(with = "crate::ast::float_text")] f64),
+    /// An integer a double cannot hold exactly; smaller ones are `Num`. Built with `Val::int`.
+    Big(i128),
     Str(String),
     List(Vec<Val>),
     Map(Vec<(String, Val)>),
@@ -24,12 +27,15 @@ impl Val {
             Val::Num(value) => {
                 if value.is_nan() {
                     "nan".to_string()
+                } else if value.is_infinite() {
+                    if *value > 0.0 { "inf" } else { "-inf" }.to_string()
                 } else if value.fract() == 0.0 && value.abs() < 1e15 {
                     format!("{}", *value as i64)
                 } else {
                     format!("{:.6e}", value)
                 }
             }
+            Val::Big(value) => value.to_string(),
             Val::Str(value) => format!("{value:?}"),
             Val::List(items) => {
                 let mut keys: Vec<String> = items.iter().map(Val::key).collect();
@@ -42,6 +48,70 @@ impl Val {
                 format!("{{{}}}", keys.join(","))
             }
             Val::Other(text) => format!("<{text}>"),
+        }
+    }
+
+    /// An integer: a double where that is exact.
+    pub fn int(value: i128) -> Val {
+        if value.unsigned_abs() < 1_000_000_000_000_000 { Val::Num(value as f64) } else { Val::Big(value) }
+    }
+
+    /// The value if it is a whole number whose sums are exact.
+    pub fn as_int(&self) -> Option<i128> {
+        match self {
+            Val::Num(value) if value.fract() == 0.0 && value.abs() < 1e15 => Some(*value as i128),
+            Val::Big(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Val::Num(value) => Some(*value),
+            Val::Big(value) => Some(*value as f64),
+            _ => None,
+        }
+    }
+
+    /// Whether two values are equal but for rounding in the last of seven digits, which keys alone can split:
+    /// 1.2345675 and the double just below it have different keys.
+    fn close(&self, other: &Val) -> bool {
+        match (self, other) {
+            // Two exact integers differ by any amount or not at all.
+            (Val::Big(a), Val::Big(b)) => a == b,
+            (Val::Num(a), Val::Num(b)) if a.fract() == 0.0 && b.fract() == 0.0 => a == b,
+            (Val::Num(_) | Val::Big(_), Val::Num(_) | Val::Big(_)) => {
+                let (a, b) = (self.as_f64().unwrap(), other.as_f64().unwrap());
+                a == b || (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1e-9)
+            }
+            (Val::List(a), Val::List(b)) => {
+                a.len() == b.len() && {
+                    let sorted = |items: &[Val]| {
+                        let mut items = items.to_vec();
+                        items.sort_by(Val::order);
+                        items
+                    };
+                    sorted(a).iter().zip(&sorted(b)).all(|(a, b)| a.close(b))
+                }
+            }
+            (Val::Map(a), Val::Map(b)) => {
+                a.len() == b.len() && a.iter().all(|(name, value)| b.iter().any(|(other, against)| other == name && value.close(against)))
+            }
+            _ => self.key() == other.key(),
+        }
+    }
+
+    /// A total order in which close numbers are neighbours, as their texts are not.
+    pub fn order(&self, other: &Val) -> std::cmp::Ordering {
+        match (self.as_f64(), other.as_f64()) {
+            (Some(a), Some(b)) => a.total_cmp(&b),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            // By characters, as engines order text; a key has quotes and escapes that sort elsewhere.
+            _ => match (self, other) {
+                (Val::Str(a), Val::Str(b)) => a.cmp(b),
+                _ => self.key().cmp(&other.key()),
+            },
         }
     }
 
@@ -94,8 +164,13 @@ impl Val {
         match value {
             serde_json::Value::Null => Val::Null,
             serde_json::Value::Bool(value) => Val::Bool(*value),
-            serde_json::Value::Number(number) => Val::Num(number.as_f64().unwrap_or(f64::NAN)),
-            // Neo4j writes temporal values as ISO 8601 text.
+            serde_json::Value::Number(number) => match number.as_i64() {
+                Some(value) => Val::int(value as i128),
+                None => Val::Num(number.as_f64().unwrap_or(f64::NAN)),
+            },
+            // Neo4j writes temporal values as ISO 8601 text,
+            // and the doubles JSON has no numbers for by their names.
+            serde_json::Value::String(text) if matches!(text.as_str(), "NaN" | "Infinity" | "-Infinity") => Val::Num(text.parse().unwrap_or(f64::NAN)),
             serde_json::Value::String(text) => Val::Str(canonical_temporal(text).unwrap_or_else(|| text.clone())),
             serde_json::Value::Array(items) => Val::List(items.iter().map(Val::from_json).collect()),
             serde_json::Value::Object(fields) => Val::Map(fields.iter().map(|(name, value)| (name.clone(), Val::from_json(value))).collect()),
@@ -111,12 +186,12 @@ impl Val {
             D::TinyInt(value) => Val::Num(value as f64),
             D::SmallInt(value) => Val::Num(value as f64),
             D::Int(value) => Val::Num(value as f64),
-            D::BigInt(value) => Val::Num(value as f64),
-            D::HugeInt(value) => Val::Num(value as f64),
+            D::BigInt(value) => Val::int(value as i128),
+            D::HugeInt(value) => Val::int(value),
             D::UTinyInt(value) => Val::Num(value as f64),
             D::USmallInt(value) => Val::Num(value as f64),
             D::UInt(value) => Val::Num(value as f64),
-            D::UBigInt(value) => Val::Num(value as f64),
+            D::UBigInt(value) => Val::int(value as i128),
             D::Float(value) => Val::Num(value as f64),
             D::Double(value) => Val::Num(value),
             D::Decimal(value) => Val::Num(value.to_string().parse().unwrap_or(f64::NAN)),
@@ -231,6 +306,42 @@ pub fn multiset(rows: &[Row]) -> Vec<String> {
     let mut keys: Vec<String> = rows.iter().map(|row| row.iter().map(Val::key).collect::<Vec<_>>().join(" | ")).collect();
     keys.sort();
     keys
+}
+
+fn close_rows(left: &Row, right: &Row) -> bool {
+    left.len() == right.len() && left.iter().zip(right).all(|(a, b)| a.close(b))
+}
+
+/// Whether two results are the same answer: row for row when `ordered`, else as multisets.
+pub fn same_rows(left: &[Row], right: &[Row], ordered: bool) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    if ordered {
+        return sequence(left) == sequence(right) || left.iter().zip(right).all(|(a, b)| close_rows(a, b));
+    }
+    if multiset(left) == multiset(right) {
+        return true;
+    }
+    let sorted = |rows: &[Row]| {
+        let mut rows = rows.to_vec();
+        rows.sort_by(|a, b| a.iter().zip(b).map(|(x, y)| x.order(y)).find(|order| order.is_ne()).unwrap_or(std::cmp::Ordering::Equal));
+        rows
+    };
+    sorted(left).iter().zip(&sorted(right)).all(|(a, b)| close_rows(a, b))
+}
+
+/// Whether every row of `part` is in `whole` at least as often.
+pub fn contained(part: &[Row], whole: &[Row]) -> bool {
+    let mut counts: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    for key in multiset(whole) {
+        *counts.entry(key).or_default() += 1;
+    }
+    multiset(part).into_iter().all(|key| {
+        let left = counts.entry(key).or_default();
+        *left -= 1;
+        *left >= 0
+    })
 }
 
 pub fn sequence(rows: &[Row]) -> Vec<String> {

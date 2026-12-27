@@ -20,7 +20,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --no-default-features -- -D warnings
-      - run: cargo test --no-default-features
+      - run: cargo clippy --all-targets --no-default-features --features claude,age -- -D warnings
+      - run: cargo test --no-default-features --features claude,age
 
   # CI cannot build DuckGQL (it needs a duckdb-gql build), so it tests the optional Ladybug connector.
   ladybug:

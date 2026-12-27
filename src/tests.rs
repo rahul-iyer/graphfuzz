@@ -5,11 +5,12 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::ast::*;
-use crate::check::{Verdict, idempotent_labels, repeatable, same_failure, signature};
+use crate::check::{Verdict, repeatable, same_failure, signature};
 use crate::config::Weights;
 use crate::generate::{Config, Gen};
 use crate::profile::Profile;
 use crate::render;
+use crate::rewrite::idempotent_labels;
 use crate::schema::SchemaConfig;
 use crate::value::{Val, canonical_temporal, multiset};
 
@@ -49,7 +50,7 @@ fn profile(name: &str) -> Profile {
 }
 
 fn mismatch(target_rows: usize, reference_rows: usize) -> Verdict {
-    Verdict::Mismatch { target: vec![], reference: vec![], target_rows, reference_rows }
+    Verdict::Mismatch { target: vec![], reference: vec![], target_rows, reference_rows, cause: None }
 }
 
 #[test]
@@ -203,7 +204,11 @@ fn tiny_graph() -> crate::truth::Graph {
     };
     let edge = |from: i64, to: i64| FixtureEdge { label: "K", source: ("P", from), target: ("P", to), undirected: false, props: vec![] };
     let fixture = Fixture { nodes: vec![node(1, None), node(2, Some(20)), node(3, Some(30))], edges: vec![edge(1, 1), edge(1, 2), edge(2, 3)] };
-    crate::truth::Graph::new(&fixture).unwrap()
+    let mut schema = SchemaConfig::social().build(false).unwrap();
+    let int = |name, required| crate::schema::Prop { name, ty: crate::schema::Ty::Int, required };
+    schema.nodes = vec![crate::schema::NodeType { label: "P", extra: vec![], props: vec![int("id", true), int("age", false)], count: 3 }];
+    schema.edges.clear();
+    crate::truth::Graph::new(&fixture, &schema).unwrap()
 }
 
 fn clauses(query: Query) -> Vec<Clause> {
@@ -260,7 +265,7 @@ fn ground_truth_handles_optional_match_and_nulls() {
     assert_eq!(graph.count(&filtered(Expr::Not(Box::new(older))), true), Some(0));
     assert_eq!(graph.count(&filtered(Expr::IsNull(Box::new(Expr::Prop("a".to_string(), "age".to_string())), false)), true), Some(1));
     // A function it does not model: not counted.
-    assert_eq!(graph.count(&filtered(Expr::Func("abs".to_string(), vec![Expr::Lit(Lit::Int(1))])), true), None);
+    assert_eq!(graph.count(&filtered(Expr::Func("soundex".to_string(), vec![Expr::Lit(Lit::Int(1))])), true), None);
 }
 
 #[test]
@@ -292,4 +297,232 @@ fn pattern_rewrites_keep_the_pattern() {
     }
     let norec = crate::rewrite::norec(&filtered).unwrap();
     assert_eq!(render::gql(&Query::Linear(norec)), "MATCH (a {age: 20})-[:K]->(b)-[:K]->(c) RETURN count(CASE WHEN (c.age > 1) THEN 1 END) AS c0");
+}
+
+/// The schemas of some seeds of config.yml, random and adversarial, with their data.
+fn seeded(seed: u64) -> crate::schema::Schema {
+    let mut config = crate::config::FileConfig::load_seeded(Some(Path::new("config.yml")), Some(seed)).unwrap().schema;
+    if config.traits.motifs.is_empty() {
+        let mut declared = SchemaConfig::social();
+        declared.adversarial = Some(Default::default());
+        config = declared.randomized(seed);
+    }
+    config.build(false).unwrap().with_values(seed)
+}
+
+#[test]
+fn every_rewrite_keeps_its_relation_on_the_reference_evaluator() {
+    use crate::rewrite::{Context, counted, rewrites};
+    use std::collections::BTreeMap;
+    let mut checked: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut modelled = 0;
+    let mut total = 0;
+    for seed in 0..40 {
+        let schema = seeded(seed);
+        let graph = schema.graph.as_ref().unwrap();
+        let weights = Weights { multipliers: [("quant_range", 2.0), ("label_or", 3.0), ("group_by", 3.0)].into(), ..Weights::default() };
+        let config = Config { exclude: BTreeSet::new(), undirected: false, isolate: None, weights };
+        let mut generator = Gen::new(seed, &schema, &config);
+        for _ in 0..40 {
+            let generated = generator.generate();
+            for different_edges in [true, false] {
+                total += 1;
+                let Ok(answer) = graph.answer(&generated.query, different_edges) else { continue };
+                modelled += 1;
+                let context = Context { schema: &schema, different_edges, partition: generated.partition.as_ref() };
+                for rewrite in rewrites(&generated.query, &context) {
+                    let original = if rewrite.counted {
+                        let Query::Linear(linear) = &generated.query else { unreachable!() };
+                        let Ok(answer) = graph.answer(&counted(&linear.clauses), different_edges) else { continue };
+                        answer.rows
+                    } else {
+                        answer.rows.clone()
+                    };
+                    let parts: Result<Vec<_>, _> = rewrite.parts.iter().map(|part| graph.answer(part, different_edges).map(|answer| answer.rows)).collect();
+                    let Ok(parts) = parts else { continue };
+                    let derived: Vec<_> = parts.into_iter().flatten().collect();
+                    let texts: Vec<String> = rewrite.parts.iter().map(render::gql).collect();
+                    assert_ne!(
+                        rewrite.relation.holds(&original, &derived),
+                        Some(false),
+                        "seed {seed}, different_edges {different_edges}, {}: {:?}\n{}\n{}\n{:?}\n{:?}",
+                        rewrite.oracle,
+                        rewrite.relation,
+                        render::gql(&generated.query),
+                        texts.join("\n"),
+                        multiset(&original).into_iter().take(5).collect::<Vec<_>>(),
+                        multiset(&derived).into_iter().take(5).collect::<Vec<_>>()
+                    );
+                    *checked.entry(rewrite.oracle).or_default() += 1;
+                }
+            }
+        }
+    }
+    println!("{modelled} of {total} queries modelled; {checked:?}");
+    assert!(modelled * 2 > total, "the evaluator answers only {modelled} of {total} queries");
+    assert!(checked.len() >= 35, "only {} oracles ran: {checked:?}", checked.len());
+}
+
+#[test]
+fn printed_queries_parse_back_to_themselves() {
+    let schema = seeded(5);
+    let config = Config { exclude: BTreeSet::new(), undirected: false, isolate: None, weights: Weights { mutation_share: 0.2, ..Weights::default() } };
+    let mut generator = Gen::new(9, &schema, &config);
+    for _ in 0..1500 {
+        let generated = generator.generate();
+        for query in generated.all() {
+            let text = render::gql(query);
+            let parsed = crate::parse::parse(&text).unwrap_or_else(|error| panic!("{error}\n{text}"));
+            // A negated literal comes back as a negative one, so only parentheses may differ.
+            let bare = |text: &str| text.replace(['(', ')'], "");
+            assert_eq!(bare(&render::gql(&parsed)), bare(&text));
+        }
+    }
+    // Cypher's own spellings.
+    let cypher = "CYPHER 25 MATCH (n:Person)-[:KNOWS*1..2]->(m) WHERE n:City AND m.name = 'it\\'s' RETURN toUpper(n.name), collect(m) SKIP 1";
+    let query = crate::parse::parse(cypher).unwrap();
+    assert_eq!(
+        render::gql(&query),
+        "MATCH (n:Person)-[:KNOWS]->{1,2}(m) WHERE ((n IS LABELED City) AND (m.name = 'it''s')) RETURN upper(n.name) AS c0, collect_list(m) AS c1 OFFSET 1"
+    );
+    assert!(crate::parse::parse("MATCH (n) RETURN n ORDER").is_err());
+}
+
+/// A wrong count on `MATCH (a:L)-[:E]->(b) WHERE a.id <= limit` over a seed's schema, as a run would report it.
+fn found(seed: u64, limit: i64, oracle: &str) -> crate::corpus::Bug {
+    let schema = seeded(seed);
+    let (source, label) = (schema.edges[0].source, schema.edges[0].label);
+    let mut query = counting(vec![path(node("a", Some(name(source))), vec![(edge(Some(name(label))), node("b", None))])]);
+    if let Query::Linear(linear) = &mut query
+        && let Clause::Match { filter, .. } = &mut linear.clauses[0]
+    {
+        *filter = Some(Expr::bin(BinOp::Le, Expr::Prop("a".to_string(), "id".to_string()), Expr::Lit(Lit::Int(limit))));
+    }
+    let verdict = Verdict::Metamorphic {
+        oracle: oracle.to_string(),
+        variant: render::gql(&query),
+        detail: "differs".to_string(),
+        expected: vec!["1".to_string()],
+        actual: vec!["2".to_string()],
+    };
+    let failure = crate::shrink::Failure { generated: crate::generate::Generated::of(vec![query.clone()], None), verdict, schema, cut_short: false };
+    crate::corpus::Bug::new("engine", &failure, render::gql(&query), String::new(), 1, seed, false)
+}
+
+#[test]
+fn a_bug_keeps_its_id_whatever_its_names_and_values() {
+    let first = found(1, 3, "ternary");
+    assert_eq!(first.id, found(2, 40, "ternary").id);
+    assert_ne!(first.id, found(1, 3, "ground_truth").id);
+    // A named difference is one bug, whichever oracle came upon it.
+    assert_eq!(found(1, 3, "ternary@other_match_mode").id, found(2, 3, "ground_truth@other_match_mode").id);
+    assert_eq!(crate::corpus::dedup(vec![first.clone(), found(2, 40, "ternary")]).iter().map(|bug| bug.cases).collect::<Vec<_>>(), [2]);
+}
+
+#[test]
+fn a_baseline_knows_open_bugs_and_reports_the_return_of_fixed_ones() {
+    use crate::corpus::{Known, Status, read_dir, write};
+    let dir = std::env::temp_dir().join(format!("graphfuzz-corpus-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bug = found(1, 3, "ternary");
+    let file = write(&dir, &bug).unwrap();
+    // The file holds all a replay needs.
+    let (_, read) = read_dir(&dir).unwrap().remove(0);
+    assert_eq!(read.id, bug.id);
+    let schema = read.replay.schema().unwrap();
+    assert_eq!(schema.data.nodes.len(), seeded(1).data.nodes.len());
+    assert_eq!(render::gql(&read.replay.generated().query), render::gql(&bug.replay.statements[0]));
+
+    let known = Known::load(&dir, false).unwrap();
+    assert!(known.find(&found(5, 7, "ternary")).is_some());
+    assert!(known.find(&found(5, 7, "ground_truth")).is_none());
+    std::fs::write(&file, serde_json::to_string(&crate::corpus::Bug { status: Status::Fixed, ..bug.clone() }).unwrap()).unwrap();
+    assert!(Known::load(&dir, false).unwrap().find(&bug).is_none());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn plans_with_the_same_operators_have_one_shape() {
+    use crate::plan::{Plan, difference, from_indented};
+    let plan = |text: &str| Plan::from_json(&serde_json::from_str(text).unwrap(), "op").unwrap();
+    let scan = plan(r#"{"op": "Limit@neo4j", "children": [{"op": "Limit", "children": [{"op": "Scan"}]}]}"#);
+    assert_eq!(scan.shape(), "Limit(Scan)");
+    let seek = plan(r#"{"op": "Limit", "children": [{"op": "Seek"}]}"#);
+    assert_eq!(difference(&scan, &seek), "-Limit -Scan +Seek");
+    let lines = ["Results", "    Join | a", "        Scan | b", "        Scan | c"].map(String::from);
+    assert_eq!(from_indented(&lines, 4).unwrap().shape(), "Results(Join(Scan, Scan))");
+}
+
+#[test]
+fn every_built_in_dialect_loads_and_extends_another() {
+    for dialect in ["gql", "cypher25", "opencypher", "memgraph", "falkordb", "age", "neptune", "spanner"] {
+        profile(dialect);
+    }
+    // openCypher cannot say what its dialects cannot either, unless they add it.
+    let lacks = |dialect: &str, feature: &str| profile(dialect).unsupported.iter().any(|name| name == feature);
+    assert!(lacks("opencypher", "all_shortest") == lacks("neptune", "all_shortest"));
+    assert!(lacks("neptune", "power") && !lacks("opencypher", "power"));
+}
+
+#[test]
+fn readings_an_engine_may_have_change_only_what_they_name() {
+    use crate::truth::Semantics;
+    let graph = tiny_graph();
+    let base = Semantics::from(true);
+    let any = clauses(counting(vec![path(node("a", None), vec![hop(Dir::Any, None, node("b", None))])]));
+    assert_eq!(graph.count(&any, Semantics { loops_twice: true, ..base }), Some(6));
+    // A constant beside count(*) over no rows: no group, or the one group of an aggregation without keys.
+    let mut query = counting(vec![path(node("a", Some(name("Nothing"))), vec![])]);
+    if let Query::Linear(Linear { tail: Tail::Return(result), .. }) = &mut query
+        && let ReturnItems::Items(items) = &mut result.items
+    {
+        items.push((Expr::Lit(Lit::Int(1)), Some("c1".to_string())));
+    }
+    let rows = |reading: Semantics| graph.answer(&query, reading).unwrap().rows.len();
+    assert_eq!((rows(base), rows(Semantics { constants_are_no_keys: true, ..base })), (0, 1));
+}
+
+#[test]
+fn a_failure_not_reduced_in_time_is_left_undecided() {
+    let mut bug = found(1, 3, "ground_truth");
+    assert!(!bug.unsettled());
+    bug.cut_short = true;
+    assert!(bug.unsettled());
+    bug.class = "crash".to_string();
+    assert!(!bug.unsettled());
+}
+
+#[test]
+fn a_node_with_several_labels_is_inserted_without_brackets() {
+    let and = LabelExpr::And(Box::new(name("Person")), Box::new(name("Tagged")));
+    let insert = |label: LabelExpr| Query::Linear(Linear { clauses: vec![Clause::Insert(vec![path(node("n", Some(label)), vec![])])], tail: Tail::Finish });
+    assert!(render::gql(&insert(and.clone())).contains("INSERT (n:Person&Tagged)"));
+    let matched = counting(vec![path(node("n", Some(LabelExpr::Not(Box::new(and)))), vec![])]);
+    assert!(render::gql(&matched).contains("(n:!(Person&Tagged))"));
+}
+
+#[test]
+fn floats_that_json_lacks_survive_it() {
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0, 1.5] {
+        let literal = serde_json::to_string(&Lit::Float(value)).unwrap();
+        let Lit::Float(back) = serde_json::from_str(&literal).unwrap() else { panic!("{literal}") };
+        let answer = serde_json::to_string(&crate::value::Val::Num(value)).unwrap();
+        let crate::value::Val::Num(answered) = serde_json::from_str(&answer).unwrap() else { panic!("{answer}") };
+        for read in [back, answered] {
+            assert!(read.to_bits() == value.to_bits() || (read.is_nan() && value.is_nan()), "{value} became {read}");
+        }
+    }
+}
+
+#[test]
+fn a_bug_that_needs_more_joins_the_family_of_one_that_needs_less() {
+    let mut simple = found(1, 3, "ground_truth");
+    let mut longer = found(1, 3, "tlp_group_by");
+    let mut named = found(1, 3, "ground_truth@other_match_mode");
+    simple.features = vec!["limit".to_string()];
+    longer.features = vec!["limit".to_string(), "filter".to_string()];
+    named.features = longer.features.clone();
+    let families = crate::corpus::families(&[], &[&named, &longer, &simple]);
+    let ids: Vec<(&str, usize)> = families.iter().map(|(leader, members)| (leader.id.as_str(), members.len())).collect();
+    assert_eq!(ids, [(simple.id.as_str(), 1), (named.id.as_str(), 0)]);
 }

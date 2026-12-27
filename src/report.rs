@@ -4,12 +4,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-use crate::check::{CaseResult, Verdict, signature};
+use crate::check::{CaseResult, OracleStats, Verdict, signature};
+use crate::corpus::Bug;
 use crate::generate::FEATURES;
 use crate::profile::Profile;
 
-fn code(text: &str) -> String {
-    format!("```\n{text}\n```\n")
+/// A code block whose fence is longer than any run of backticks in the text.
+pub fn code(text: &str) -> String {
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(3.max(longest + 1));
+    format!("{fence}\n{text}\n{fence}\n")
+}
+
+pub fn html(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 fn verdict<'a>(case: &'a CaseResult, engine: &str) -> Option<&'a Verdict> {
@@ -176,7 +184,7 @@ fn engine_section(out: &mut String, cases: &[CaseResult], engine: &str, referenc
         let case = representative(group, engine);
         let _ = writeln!(out, "### {} case(s): {}\n", group.len(), features);
         example(out, case, engine, reference);
-        if let Some(Verdict::Mismatch { target, reference: expected, target_rows, reference_rows }) = verdict(case, engine) {
+        if let Some(Verdict::Mismatch { target, reference: expected, target_rows, reference_rows, .. }) = verdict(case, engine) {
             let _ = writeln!(out, "{engine} rows ({target_rows}):");
             out.push_str(&code(&target.join("\n")));
             let _ = writeln!(out, "{} rows ({reference_rows}):", reference.unwrap_or("reference"));
@@ -294,4 +302,58 @@ fn engine_section(out: &mut String, cases: &[CaseResult], engine: &str, referenc
             let _ = writeln!(out, "- {count}: `{}`", escape(message));
         }
     }
+}
+
+/// The run's distinct bugs, each with its smallest reproducer, new ones first.
+pub fn bugs(new: &[&Bug], known: &[&Bug], unsettled: &[&Bug], findings: &BTreeSet<String>, baseline: bool) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "## Bugs ({})\n", new.len() + known.len() + unsettled.len());
+    for finding in findings {
+        let _ = writeln!(out, "- **While loading the data:** {}", escape(finding));
+    }
+    if !findings.is_empty() {
+        out.push('\n');
+    }
+    let mut section = |title: &str, bugs: &[&Bug]| {
+        if bugs.is_empty() {
+            return;
+        }
+        let _ = writeln!(out, "### {title} ({})\n\n| id | engine | class | oracle | cases | reduced query |\n|---|---|---|---|---|---|", bugs.len());
+        // Bugs that probably have one cause stand together, under the simplest.
+        for (leader, members) in crate::corpus::families(&[], bugs) {
+            for bug in std::iter::once(leader).chain(members) {
+                let query = bug.replay.statements.iter().map(crate::render::gql).collect::<Vec<_>>().join("; ");
+                let id = if bug.id == leader.id { bug.id.clone() } else { format!("↳ {}", bug.id) };
+                let _ = writeln!(out, "| {id} | {} | {} | {} | {} | `{}` |", bug.engine, bug.class, escape(&bug.oracle), bug.cases, escape(&query));
+            }
+        }
+        for bug in bugs {
+            let script = bug.script().unwrap_or_else(|error| error.to_string());
+            let _ = writeln!(out, "\n<details><summary>{}</summary>\n\n{}</details>", bug.id, code(&script));
+        }
+        out.push('\n');
+    };
+    if baseline {
+        section("New, not in the baseline", new);
+        section("Not reduced in time to tell which bugs they are", unsettled);
+        section("Known from the baseline", known);
+    } else {
+        section("Found", new);
+    }
+    out
+}
+
+/// What each oracle did on each engine, over the whole run.
+pub fn oracles(engines: &BTreeMap<String, BTreeMap<String, OracleStats>>) -> String {
+    let mut out = String::from(
+        "\n## Oracles\n\nChecked: queries the oracle compared. Rejected: queries whose rewrite the engine did not run, so nothing was compared. Same plan: of the rewrites whose plan was read, those the planner turned into the original's; an oracle that collapses is run less.\n\n| engine | oracle | checked | rejected | same plan |\n|---|---|---|---|---|\n",
+    );
+    for (engine, oracles) in engines {
+        for (oracle, stats) in oracles {
+            let same =
+                if stats.planned == 0 { String::new() } else { format!("{:.0}% of {}", 100.0 * stats.collapsed as f64 / stats.planned as f64, stats.planned) };
+            let _ = writeln!(out, "| {engine} | {oracle} | {} | {} | {same} |", stats.checked, stats.rejected);
+        }
+    }
+    out
 }
