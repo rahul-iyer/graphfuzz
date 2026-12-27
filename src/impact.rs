@@ -164,7 +164,8 @@ pub fn build(command: &str, repo: &Path, cache: &Path) -> Result<PathBuf> {
             let errors = String::from_utf8_lossy(&output.stderr).into_owned();
             bail!("{command} failed: {}", errors.lines().last().unwrap_or(""));
         }
-        fs::copy(source.join("graphify-out/graph.json"), &graph).context("Graphify wrote no graph.json")?;
+        // Atomic rename within `cache`, so concurrent runs never read a half-written graph.
+        fs::rename(source.join("graphify-out/graph.json"), &graph).context("Graphify wrote no graph.json")?;
         Ok(graph.clone())
     })();
     fs::remove_dir_all(&copy).ok();
@@ -260,8 +261,9 @@ impl<'a> Impact<'a> {
     /// Without a graph, the functions git names are all that is known.
     pub fn of(diff: &'a str, graph: Option<&CodeGraph>) -> Impact<'a> {
         let (mut hunks, others) = hunks(diff);
-        // Each touched symbol by its name, with its file, its number of changed lines, and its place in the graph.
-        let mut touched: BTreeMap<String, (String, usize, Option<usize>)> = BTreeMap::new();
+        // Each touched symbol by its graph identity (or file and name without one), so same-named functions in
+        // different files keep their own callers while declarations and definitions of one symbol merge.
+        let mut touched: BTreeMap<(Option<usize>, String, String), (String, usize)> = BTreeMap::new();
         let mut weights: Vec<usize> = Vec::new();
         for hunk in &hunks {
             let mut reach = 0;
@@ -273,7 +275,8 @@ impl<'a> Impact<'a> {
                     _ => continue,
                 };
                 reach = reach.max(symbol.and_then(|symbol| graph.map(|graph| graph.callers[symbol].len())).unwrap_or(0));
-                touched.entry(name).or_insert_with(|| (hunk.file.to_string(), 0, symbol)).1 += 1;
+                let scope = if symbol.is_some() { String::new() } else { hunk.file.to_string() };
+                touched.entry((symbol, scope, name)).or_insert_with(|| (hunk.file.to_string(), 0)).1 += 1;
             }
             // Changed behavior of what much else calls tells the most; new code that nothing called before, less.
             weights.push((1 + 2 * hunk.removed.min(20) + hunk.changed.len().min(40)) * (1 + reach.min(20)));
@@ -290,10 +293,10 @@ impl<'a> Impact<'a> {
         order.sort();
         let mut slots: Vec<Option<Hunk>> = hunks.drain(..).map(Some).collect();
         let hunks = order.into_iter().filter_map(|(_, _, index)| slots[index].take()).collect();
-        let changed: BTreeSet<usize> = touched.values().filter_map(|(_, _, symbol)| *symbol).collect();
+        let changed: BTreeSet<usize> = touched.keys().filter_map(|(symbol, _, _)| *symbol).collect();
         let mut touched: Vec<Touched> = touched
             .into_iter()
-            .map(|(name, (file, lines, symbol))| {
+            .map(|((symbol, _, name), (file, lines))| {
                 let reached = match (graph, symbol) {
                     (Some(graph), Some(symbol)) => reached(graph, symbol, &changed),
                     _ => vec![],
@@ -454,5 +457,27 @@ mod tests {
         let hunk = |index: usize| format!("@@ -{0},1 +{0},9 @@ f{index}()\n{1}", index * 100 + 1, "+é long line of code\n".repeat(200));
         let diff = format!("diff --git a/a.rs b/a.rs\n{}", (0..50).map(hunk).collect::<String>());
         assert!(Impact::of(&diff, None).brief(20_000).len() < 21_000);
+    }
+
+    #[test]
+    fn same_named_symbols_in_different_files_keep_their_own_callers() {
+        let diff = "diff --git a/src/a.rs b/src/a.rs\n@@ -5,1 +5,2 @@ fn parse()\n+a\n\
+            diff --git a/src/b.rs b/src/b.rs\n@@ -5,1 +5,2 @@ fn parse()\n+b\n";
+        let graph = CodeGraph::parse(
+            r#"{"nodes": [
+                {"id": "pa", "label": "parse", "source_file": "src/a.rs", "source_location": "L1"},
+                {"id": "pb", "label": "parse", "source_file": "src/b.rs", "source_location": "L1"},
+                {"id": "ca", "label": "CallerA", "source_file": "src/ca.rs", "source_location": "L1"},
+                {"id": "cb", "label": "CallerB", "source_file": "src/cb.rs", "source_location": "L1"}],
+                "links": [
+                    {"source": "ca", "target": "pa", "relation": "calls"},
+                    {"source": "cb", "target": "pb", "relation": "calls"}]}"#,
+        )
+        .unwrap();
+        let impact = Impact::of(diff, Some(&graph));
+        assert_eq!(impact.touched.len(), 2);
+        let callers: BTreeSet<&str> = impact.touched.iter().flat_map(|t| t.reached.iter().map(|(name, _)| name.as_str())).collect();
+        assert_eq!(callers, BTreeSet::from(["CallerA", "CallerB"]));
+        assert_eq!(Impact::of(diff, None).touched.len(), 2);
     }
 }

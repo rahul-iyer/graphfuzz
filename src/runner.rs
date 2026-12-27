@@ -313,10 +313,19 @@ fn predicate_for(linear: &Linear, schema: &Schema, seed: u64) -> Option<Expr> {
         _ => return Some(Expr::bin(BinOp::Le, Expr::Prop(var, "id".to_string()), Expr::Lit(Lit::Int(3)))),
     };
     let mut rng = Rng::new(seed);
-    let props: Vec<_> = schema.node(label).props.iter().filter(|prop| matches!(prop.ty, crate::schema::Ty::Int | crate::schema::Ty::Str)).collect();
+    let props: Vec<_> = schema
+        .node(label)
+        .props
+        .iter()
+        .filter(|prop| matches!(prop.ty, crate::schema::Ty::Int | crate::schema::Ty::Str))
+        .filter(|prop| schema.values.get(&(label, prop.name)).is_some_and(|values| values.iter().any(|value| !matches!(value, Lit::Null))))
+        .collect();
+    if props.is_empty() {
+        return None;
+    }
     let prop = rng.pick(&props).name;
-    let values = schema.values.get(&(label, prop))?;
-    Some(Expr::bin(BinOp::Le, Expr::Prop(var, prop.to_string()), Expr::Lit(rng.pick(values).clone())))
+    let values: Vec<_> = schema.values.get(&(label, prop))?.iter().filter(|value| !matches!(value, Lit::Null)).collect();
+    Some(Expr::bin(BinOp::Le, Expr::Prop(var, prop.to_string()), Expr::Lit((*rng.pick(&values)).clone())))
 }
 
 /// What the workers share: when to stop, and which plans and failures some worker has already seen.

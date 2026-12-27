@@ -210,16 +210,21 @@ impl FileConfig {
     /// Loads a configuration; `seed` overrides the file's. `seed: random` in the file draws one from the clock,
     /// and a random schema is drawn from whichever seed results, so `--seed` repeats a run exactly.
     pub fn load_seeded(path: Option<&Path>, seed: Option<u64>) -> Result<FileConfig> {
+        FileConfig::load_with_random_seed(path, seed, || {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            now.as_nanos() as u64 % 1_000_000_000
+        })
+    }
+
+    /// Like `load_seeded`, using `random` when the configuration says `seed: random` and no `--seed` was given.
+    pub fn load_with_random_seed(path: Option<&Path>, seed: Option<u64>, random: impl FnOnce() -> u64) -> Result<FileConfig> {
         let Some(path) = path else { return Ok(FileConfig::default()) };
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let mut value: serde_yaml::Value = serde_yaml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         if let serde_yaml::Value::Mapping(map) = &mut value {
             let drawn = match (seed, map.get("seed")) {
                 (Some(seed), _) => Some(seed),
-                (None, Some(serde_yaml::Value::String(word))) if word == "random" => {
-                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-                    Some(now.as_nanos() as u64 % 1_000_000_000)
-                }
+                (None, Some(serde_yaml::Value::String(word))) if word == "random" => Some(random()),
                 _ => None,
             };
             if let Some(seed) = drawn {

@@ -104,8 +104,9 @@ pub fn run(settings: &Settings) -> Result<Outcome> {
         Some(path) => fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?,
         None => git_diff(&settings.repo, &settings.base)?,
     };
-    // The queries are written for the graph of one seed, so the seed is settled before they are.
-    let file = FileConfig::load_seeded(Some(&settings.config), settings.seed)?;
+    // The queries are written for the graph of one seed, so the seed is settled before they are. Deriving a
+    // random seed from the diff keeps re-runs on the same change hitting the plan cache and matching its graph.
+    let file = FileConfig::load_with_random_seed(Some(&settings.config), settings.seed, || fnv(&diff) % 1_000_000_000)?;
     fs::create_dir_all(&file.out)?;
     let graph = code_graph(settings, &file.out);
     let impact = Impact::of(&diff, graph.as_ref());
@@ -469,5 +470,20 @@ mod tests {
         assert!(plan_in("no").is_err());
         let answered = ask_command("cat >/dev/null; echo '{\"focus\": [\"union\"]}'", "prompt").unwrap();
         assert_eq!(answered.focus, ["union"]);
+    }
+
+    #[test]
+    fn a_random_seed_can_come_from_the_diff() {
+        let dir = std::env::temp_dir().join(format!("graphfuzz-seed-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let random_cfg = dir.join("random.yml");
+        let fixed_cfg = dir.join("fixed.yml");
+        fs::write(&random_cfg, "seed: random\n").unwrap();
+        fs::write(&fixed_cfg, "seed: 42\n").unwrap();
+        assert_eq!(FileConfig::load_with_random_seed(Some(&random_cfg), None, || 99).unwrap().seed, 99);
+        assert_eq!(FileConfig::load_with_random_seed(Some(&random_cfg), Some(7), || 99).unwrap().seed, 7);
+        assert_eq!(FileConfig::load_with_random_seed(Some(&fixed_cfg), None, || 99).unwrap().seed, 42);
+        assert_eq!(FileConfig::load_with_random_seed(Some(&fixed_cfg), Some(7), || 99).unwrap().seed, 7);
+        fs::remove_dir_all(&dir).ok();
     }
 }

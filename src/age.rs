@@ -252,6 +252,10 @@ impl Engine for Age {
         self.sql(0, &sql)
     }
 
+    fn supports_settings(&self) -> bool {
+        true
+    }
+
     fn read_with(&mut self, before: &[String], query: &str, after: &[String]) -> Result<Outcome> {
         for setting in before {
             if let Outcome::Error(message) = self.sql(0, setting)? {

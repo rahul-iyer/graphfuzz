@@ -106,10 +106,17 @@ impl Engine for Guard {
         self.outcome(|engine| engine.read(query))
     }
 
+    fn supports_settings(&self) -> bool {
+        self.engine.supports_settings()
+    }
+
     fn read_with(&mut self, before: &[String], query: &str, after: &[String]) -> Result<Outcome> {
-        // A connector without settings says so as an error, which is about the configuration, not the server.
         if !before.is_empty() || !after.is_empty() {
-            return self.engine.read_with(before, query, after);
+            // A connector without settings says so as an error, which is about the configuration, not the server.
+            if !self.engine.supports_settings() {
+                return self.engine.read_with(before, query, after);
+            }
+            return self.outcome(|engine| engine.read_with(before, query, after));
         }
         self.read(query)
     }
@@ -175,6 +182,7 @@ mod tests {
     /// A server that forgets its data in a crash, and later goes away.
     struct Fragile {
         loads: std::sync::Arc<Mutex<usize>>,
+        settings: bool,
     }
 
     impl Engine for Fragile {
@@ -188,6 +196,15 @@ mod tests {
                 "leave" => bail!("connection refused"),
                 _ => Ok(Outcome::Rows { columns: vec![], rows: vec![] }),
             }
+        }
+        fn supports_settings(&self) -> bool {
+            self.settings
+        }
+        fn read_with(&mut self, before: &[String], query: &str, after: &[String]) -> Result<Outcome> {
+            if !self.settings && (!before.is_empty() || !after.is_empty()) {
+                bail!("this connector takes no setting statements");
+            }
+            self.read(query)
         }
         fn transactional(&self) -> bool {
             false
@@ -206,16 +223,26 @@ mod tests {
     #[test]
     fn a_crash_costs_one_query_and_the_data_is_loaded_again() {
         let loads = std::sync::Arc::new(Mutex::new(0));
-        let mut guard = Guard::new(Box::new(Fragile { loads: loads.clone() }));
+        let mut guard = Guard::new(Box::new(Fragile { loads: loads.clone(), settings: false }));
         let schema = crate::schema::SchemaConfig::social().build(false).unwrap().with_values(1);
         let profile = Profile::load("opencypher", std::path::Path::new("."), &[], &[], None).unwrap();
         guard.setup(&schema, &schema, &profile, true).unwrap();
+        assert!(guard.read_with(&["SET x = 1".to_string()], "fine", &[]).is_err());
         assert!(matches!(guard.read("crash").unwrap(), Outcome::Crash(_)));
         assert!(matches!(guard.read("fine").unwrap(), Outcome::Rows { .. }));
         assert_eq!(*loads.lock().unwrap(), 2);
         // Away: the answer says so, and the next question does not wait for the server.
         assert!(matches!(guard.read("leave").unwrap(), Outcome::Transport(_)));
         assert!(matches!(guard.read("fine").unwrap(), Outcome::Transport(_)));
+        assert_eq!(*loads.lock().unwrap(), 2);
+
+        // A connector with settings still recovers after a crash on `read_with`.
+        let loads = std::sync::Arc::new(Mutex::new(0));
+        let mut guard = Guard::new(Box::new(Fragile { loads: loads.clone(), settings: true }));
+        guard.setup(&schema, &schema, &profile, true).unwrap();
+        let before = ["SET x = 1".to_string()];
+        assert!(matches!(guard.read_with(&before, "crash", &[]).unwrap(), Outcome::Crash(_)));
+        assert!(matches!(guard.read_with(&before, "fine", &[]).unwrap(), Outcome::Rows { .. }));
         assert_eq!(*loads.lock().unwrap(), 2);
     }
 }

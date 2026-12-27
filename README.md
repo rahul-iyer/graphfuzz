@@ -20,7 +20,7 @@ and [as tools for a coding agent](#for-coding-agents).
   typed AST ──► render ──► GQL ─────────► DuckGQL ─┐
      │                 ├──► openCypher ──► Ladybug ─┼──► compare ──► reduce ──► report.md
      │                 └──► Cypher 25 ──► Neo4j ───┘   (reference)
-     └──► self-checks on every engine: ground truth, planner variants, equivalent patterns, TLP, NoREC
+     └──► self-checks on every engine: ground truth, planner variants, rewrites, TLP, indexes, writes
 ```
 
 ## Quickstart
@@ -215,7 +215,8 @@ graphfuzz diff-fuzz --repo ~/my-engine --base origin/main     # writes comment.m
 4. It writes the new bugs, reduced, as a comment for the pull request.
 
 The model only aims; every bug reported is one that an oracle confirmed. A change of nothing but tests or documents
-asks no model, and the same change is not asked about twice as long as the output directory is kept.
+asks no model. When `seed: random` is used and `--seed` is omitted, `diff-fuzz` derives the seed from the diff, so
+the same change keeps its graph and is not asked about twice as long as the output directory is kept.
 
 **With an agent you already use.** `--agent` asks a coding agent on your machine, over the
 [Agent Client Protocol](https://agentclientprotocol.com), with the login and plan it has. No API key is needed:
@@ -263,7 +264,7 @@ claude mcp add graphfuzz -- /path/to/graphfuzz mcp --config /path/to/config.yml
 |---|---|
 | `describe` | the feature names, and the graph of a seed |
 | `check_query` | one query on every engine, through every oracle |
-| `fuzz_focus` | fuzzes chosen features for a limited time; ten minutes unless told otherwise |
+| `fuzz_focus` | fuzzes chosen features for a limited time; one minute unless told otherwise |
 | `replay_corpus` | runs the saved bugs again |
 
 `run`, `check`, `replay` and `diff-fuzz` print the same results with `--json`.
@@ -294,8 +295,8 @@ cargo test --no-default-features      # needs no engine
 ```
 
 CI can't build DuckGQL. Instead, it runs the checks above without the embedded engines, with the `claude` and `age`
-features, and with Ladybug. Then
-it runs a short fuzzing session of Ladybug against Neo4j. See [CONTRIBUTING.md](CONTRIBUTING.md).
+features, and with Ladybug. Then it runs a short fuzzing session of Ladybug against Neo4j. See
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

@@ -74,6 +74,10 @@ pub trait Engine: Send {
     /// undirected edge types, for an engine that also holds that graph.
     fn setup(&mut self, schema: &Schema, undirected: &Schema, profile: &Profile, load: bool) -> Result<()>;
     fn read(&mut self, query: &str) -> Result<Outcome>;
+    /// Whether `read_with` accepts `before`/`after` setting statements.
+    fn supports_settings(&self) -> bool {
+        false
+    }
     /// Reads with settings: `before` runs first in the same session, and `after` restores the defaults.
     fn read_with(&mut self, before: &[String], query: &str, after: &[String]) -> Result<Outcome> {
         if !before.is_empty() || !after.is_empty() {
@@ -474,6 +478,10 @@ impl Engine for DuckGql {
         Ok(worker_outcomes(self.worker().run(&statements)?, 2).remove(1))
     }
 
+    fn supports_settings(&self) -> bool {
+        true
+    }
+
     fn read_with(&mut self, before: &[String], query: &str, after: &[String]) -> Result<Outcome> {
         let mut statements = vec![self.select()];
         statements.extend(before.iter().map(|sql| self.setting(sql)));
@@ -614,6 +622,10 @@ impl Engine for Ladybug {
 
     fn read(&mut self, query: &str) -> Result<Outcome> {
         Ok(worker_outcomes(self.worker().run(&[reading(query)])?, 1).remove(0))
+    }
+
+    fn supports_settings(&self) -> bool {
+        true
     }
 
     fn read_with(&mut self, before: &[String], query: &str, after: &[String]) -> Result<Outcome> {
